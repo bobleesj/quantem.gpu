@@ -10,6 +10,7 @@ file headers and compressed bytes on the host; nothing touches a GPU.
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -72,6 +73,167 @@ def detector_sources(master: h5py.File) -> list[DetectorSource]:
     return sources
 
 
+def frame_stack_shape(dataset: h5py.Dataset) -> tuple[int, int, int] | None:
+    """Return ``(frames, rows, columns)`` of a detector frame stack, else None.
+
+    Arina stores ``(frames, rows, columns)``. DECTRIS-DAQ (NXmx) adds a
+    threshold-channel axis, ``(frames, 1, rows, columns)``; one channel carries
+    no information and its frames are the same ``(rows, columns)`` images.
+
+    Parameters
+    ----------
+    dataset : h5py.Dataset
+        Candidate detector dataset.
+
+    Returns
+    -------
+    tuple of int or None
+        Frame count and detector shape, or None for any other layout.
+    """
+    shape = tuple(int(size) for size in dataset.shape)
+    if len(shape) == 3:
+        return shape
+    if len(shape) == 4 and shape[1] == 1:
+        return (shape[0], shape[2], shape[3])
+    return None
+
+
+@dataclass(frozen=True)
+class FrameDataset:
+    """Frames ``first:stop`` of one stored (non-virtual) detector dataset."""
+
+    path: str
+    dataset_path: str
+    first: int
+    stop: int
+
+
+def frame_datasets(dataset: h5py.Dataset) -> list[FrameDataset]:
+    """Resolve a detector dataset to the stored datasets that hold its frames, in frame order.
+
+    A stored dataset resolves to itself. A virtual dataset (DECTRIS-DAQ writes
+    ``entry/data/data`` as a map onto its ``*_data_NNNNNN.h5`` files) has no
+    chunks of its own, so each mapped block becomes a frame range of its
+    source dataset.
+
+    Parameters
+    ----------
+    dataset : h5py.Dataset
+        Stored or virtual detector dataset.
+
+    Returns
+    -------
+    list of FrameDataset
+        Stored frame ranges whose concatenation is the dataset's frames.
+
+    Raises
+    ------
+    ValueError
+        If a virtual map does not copy whole frames along the first axis, or
+        leaves frames unmapped.
+    """
+    filename = os.path.abspath(dataset.file.filename)
+    if not dataset.is_virtual:
+        return [FrameDataset(filename, dataset.name, 0, int(dataset.shape[0]))]
+    stack = frame_stack_shape(dataset)
+    if stack is None:
+        raise ValueError(f"Virtual detector dataset {dataset.name!r} has shape {dataset.shape}, not a frame stack.")
+    frame_points = math.prod(dataset.shape[1:])
+    frame_last = [size - 1 for size in dataset.shape[1:]]
+    parts = []
+    for mapping in dataset.virtual_sources():
+        (v_first, *v_rest_first), (v_last, *v_rest_last) = mapping.vspace.get_select_bounds()
+        frames = v_last - v_first + 1
+        source = mapping.file_name
+        if source == ".":
+            path = filename
+        else:
+            path = source if os.path.isabs(source) else os.path.join(os.path.dirname(filename), source)
+        path = os.path.abspath(path)
+        whole_frames = (
+            list(v_rest_first) == [0] * (dataset.ndim - 1)
+            and list(v_rest_last) == frame_last
+            and mapping.vspace.get_select_npoints() == frames * frame_points
+        )
+        if mapping.src_space.get_select_type() == h5py.h5s.SEL_ALL:
+            # DECTRIS-DAQ maps each whole source dataset and records no source extent.
+            with h5py.File(path, "r") as handle:
+                source_shape = handle[mapping.dset_name].shape
+            s_first = 0
+            whole_frames = whole_frames and tuple(source_shape) == (frames, *dataset.shape[1:])
+        else:
+            (s_first, *s_rest_first), (s_last, *s_rest_last) = mapping.src_space.get_select_bounds()
+            whole_frames = (
+                whole_frames
+                and list(s_rest_first) == [0] * (dataset.ndim - 1)
+                and list(s_rest_last) == frame_last
+                and s_last - s_first + 1 == frames
+                and mapping.src_space.get_select_npoints() == frames * frame_points
+            )
+        if not whole_frames:
+            raise ValueError(f"Virtual detector dataset {dataset.name!r} maps partial frames; read it through HDF5.")
+        parts.append((v_first, FrameDataset(path, mapping.dset_name, s_first, s_first + frames)))
+    parts.sort(key=lambda item: item[0])
+    cursor = 0
+    for v_first, part in parts:
+        if v_first != cursor:
+            raise ValueError(f"Virtual detector dataset {dataset.name!r} leaves frames {cursor}-{v_first - 1} unmapped.")
+        cursor += part.stop - part.first
+    if cursor != stack[0]:
+        raise ValueError(f"Virtual detector dataset {dataset.name!r} maps {cursor} of {stack[0]} frames.")
+    return [part for _, part in parts]
+
+
+def is_bitshuffle_frame_dataset(dataset: h5py.Dataset) -> bool:
+    """Return whether every frame of ``dataset`` is its own bitshuffle+LZ4 HDF5 chunk.
+
+    This is the layout the GPU decoders read directly. A virtual dataset
+    qualifies when all of its source datasets do.
+
+    Parameters
+    ----------
+    dataset : h5py.Dataset
+        Stored or virtual detector dataset.
+
+    Returns
+    -------
+    bool
+        True when the GPU chunk reader can load the dataset.
+    """
+    if dataset.is_virtual:
+        try:
+            parts = frame_datasets(dataset)
+            for part in parts:
+                with h5py.File(part.path, "r") as handle:
+                    if not is_bitshuffle_frame_dataset(handle[part.dataset_path]):
+                        return False
+        except (OSError, KeyError, ValueError):
+            return False
+        return bool(parts)
+    if frame_stack_shape(dataset) is None or dataset.chunks is None:
+        return False
+    if any(int(size) != 1 for size in dataset.chunks[: dataset.ndim - 2]):
+        return False
+    plist = dataset.id.get_create_plist()
+    # 32008 is the registered HDF5 filter id of bitshuffle+LZ4.
+    return 32008 in {plist.get_filter(index)[0] for index in range(plist.get_nfilters())}
+
+
+def _master_frame_datasets(sources: list[DetectorSource]) -> tuple[list[FrameDataset], bool]:
+    """Stored frame datasets of all detector sources of a master, in frame order.
+
+    Returns the frame datasets and whether any source was a virtual dataset.
+    """
+    parts = []
+    virtual = False
+    for source in sources:
+        with h5py.File(source.path, "r") as handle:
+            dataset = handle[source.dataset_path]
+            virtual = virtual or dataset.is_virtual
+            parts.extend(frame_datasets(dataset))
+    return parts, virtual
+
+
 def master_frame_sources(filepath: str) -> list[dict]:
     """Return the detector-frame chunk index for one master.
 
@@ -92,6 +254,8 @@ def master_frame_sources(filepath: str) -> list[dict]:
         del _MASTER_FRAME_SOURCE_CACHE[key]
 
     disk_cache_path = _frame_source_cache_path(filepath, chunk_names)
+    # Virtual datasets resolve to the stored datasets that hold their chunks.
+    parts, virtual = _master_frame_datasets(sources)
     # The file signature that keys the chunk-index caches.
     signature = {
         "master": _file_stat_signature(filepath),
@@ -104,9 +268,16 @@ def master_frame_sources(filepath: str) -> list[dict]:
         ],
         "chunk_names": chunk_names,
     }
+    if virtual:
+        # Only virtual masters record their resolved files, so existing Arina caches stay valid.
+        signature["frame_datasets"] = [
+            {**_file_stat_signature(part.path), "dataset_path": part.dataset_path,
+             "first": part.first, "stop": part.stop}
+            for part in parts
+        ]
     file_signatures = [signature["master"], *[
-        {name: value for name, value in item.items() if name != "dataset_path"}
-        for item in signature["sources"]
+        {name: value for name, value in item.items() if name not in {"dataset_path", "first", "stop"}}
+        for item in [*signature["sources"], *signature.get("frame_datasets", [])]
     ]]
     if disk_cache_path is not None:
         cached = _load_frame_source_disk_cache(
@@ -118,28 +289,36 @@ def master_frame_sources(filepath: str) -> list[dict]:
             return cached
 
     source_infos: list[dict] = []
-    for source in sources:
-        with h5py.File(source.path, "r") as detector_file:
-            dataset = detector_file[source.dataset_path]
-            if dataset.ndim != 3:
+    for part in parts:
+        with h5py.File(part.path, "r") as detector_file:
+            dataset = detector_file[part.dataset_path]
+            stack = frame_stack_shape(dataset)
+            if stack is None:
                 raise ValueError(
-                    "load(..., scan_region=...) currently supports flattened "
-                    f"3D detector chunks; got {dataset.shape} in {source.path}"
+                    "The GPU chunk reader reads (frames, rows, columns) or single-channel "
+                    f"(frames, 1, rows, columns) detector data; got {dataset.shape} in {part.path}"
                 )
-            if dataset.chunks is None or int(dataset.chunks[0]) != 1:
+            if dataset.chunks is None or any(int(size) != 1 for size in dataset.chunks[: dataset.ndim - 2]):
                 raise ValueError(
-                    "load(..., scan_region=...) requires one detector frame per "
-                    f"HDF5 chunk; got chunks={dataset.chunks} in {source.path}"
+                    "The GPU chunk reader needs one detector frame per "
+                    f"HDF5 chunk; got chunks={dataset.chunks} in {part.path}"
                 )
-            chunk_infos = chunk_locations(dataset)
+            chunk_infos = np.asarray(chunk_locations(dataset), dtype=np.uint64)
+            if part.first or part.stop != stack[0]:
+                if len(chunk_infos) < part.stop:
+                    raise ValueError(
+                        f"{part.path} holds {len(chunk_infos)} written frame chunks; "
+                        f"its virtual map reads frames {part.first}-{part.stop - 1}."
+                    )
+                chunk_infos = chunk_infos[part.first:part.stop]
             source_infos.append(
                 {
-                    "path": source.path,
-                    "dataset_path": source.dataset_path,
-                    "n_frames": int(dataset.shape[0]),
-                    "frame_shape": tuple(int(size) for size in dataset.shape[1:]),
+                    "path": part.path,
+                    "dataset_path": part.dataset_path,
+                    "n_frames": part.stop - part.first,
+                    "frame_shape": stack[1:],
                     "dtype": dataset.dtype,
-                    "chunk_infos": np.asarray(chunk_infos, dtype=np.uint64),
+                    "chunk_infos": chunk_infos,
                 }
             )
     _MASTER_FRAME_SOURCE_CACHE[key] = (file_signatures, source_infos)
