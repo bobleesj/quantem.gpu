@@ -877,7 +877,7 @@ class DirectPtychoResult(Mapping[str, float]):
                 titles = [titles[index:index + columns] for index in range(0, count, columns)]
             if isinstance(bars, list):
                 bars = [bars[index:index + columns] for index in range(0, count, columns)]
-        from quantem.core.visualization import show_2d
+        from quantem.gpu.display._compat import show_2d
 
         figure, _ = show_2d(
             arrays, title=titles,
@@ -1293,7 +1293,7 @@ def _phase_comparison(first, *others, axsize: tuple[float, float], cmap: str = "
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
     from textwrap import fill
-    from quantem.core.visualization import show_2d
+    from quantem.gpu.display._compat import show_2d
 
     blocks = (count + columns - 1) // columns
     total_rows = blocks * len(groups)

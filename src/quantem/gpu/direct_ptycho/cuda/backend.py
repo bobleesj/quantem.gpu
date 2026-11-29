@@ -320,7 +320,18 @@ class CudaDirectBackend:
                 self.aberrations["C10"], self.aberrations["C12"], self.aberrations["phi12"],
             )
         elapsed_s = self._elapsed_optimize + self._elapsed_refine
-        brightfield = self.browser_state().brightfield
+        center = (float(self.bright_field_center_px[0]), float(self.bright_field_center_px[1]))
+        radius = self.bright_field_radius_px
+        if radius is None:
+            distance_sq = (
+                (self.bf_inds_row.astype(cp.float64) - center[0]) ** 2
+                + (self.bf_inds_col.astype(cp.float64) - center[1]) ** 2
+            )
+            radius = float(cp.sqrt(distance_sq).max()) + 1e-3
+        detector_sampling = 0.5 * (
+            float(self.detector_sampling_mrad[0]) + float(self.detector_sampling_mrad[1])
+        )
+        edge_radius = float(self.semiangle_mrad) / detector_sampling
         return DirectPtychoResult(
             object_wave=cp.exp(1j * phase),
             backend="cuda",
@@ -335,9 +346,9 @@ class CudaDirectBackend:
             voltage_kV=self.voltage_kV,
             semiangle_mrad=self.semiangle_mrad,
             object_sampling_A=tuple(float(value) for value in self.scan_sampling),
-            bright_field_center_px=brightfield.bright_field_center_px,
-            bright_field_radius_px=brightfield.bright_field_radius_px,
-            bright_field_edge_radius_px=brightfield.bright_field_edge_radius_px,
+            bright_field_center_px=center,
+            bright_field_radius_px=radius,
+            bright_field_edge_radius_px=edge_radius,
             trial_records=self._trial_records,
             amplitude_estimated=False,
         )

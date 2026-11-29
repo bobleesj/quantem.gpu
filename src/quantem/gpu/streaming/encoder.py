@@ -13,6 +13,7 @@ No streaming is handled here: receiving, queues, threads and the acquisition lif
 caller; this module owns scan placement, ANS encoding and residency only.
 """
 
+from collections import deque
 import math
 import threading
 import time
@@ -57,6 +58,8 @@ class LiveEncoder:
         self.metadata = dict(metadata or {})
         self.identifier = uuid.uuid4().hex
         self.lock = threading.RLock()
+        self._add_lock = threading.Lock()
+        self._inflight = deque()
         self._query_sessions = 0
         self._retired = False
         self.updated = None
@@ -127,10 +130,8 @@ class LiveEncoder:
         consecutive scan chunks, and a gap or repeat is a transport fault the receiver
         must resolve (reorder or reject) before handing the batch over.
         """
-        with self.lock, cp.cuda.Device(self.device):
+        with self._add_lock, cp.cuda.Device(self.device):
             self._add(first_image_id, patterns)
-            self.updated = cp.cuda.Event()
-            self.updated.record()
 
     def _mask_flagged_pixels(self, first) -> None:
         """No pixel mask announced: the pixels at the counter's maximum (2**16 - 1 or 2**32 - 1, never a count) in
@@ -142,19 +143,84 @@ class LiveEncoder:
         flagged = cp.all(first == np.iinfo(self.dtype).max, axis=0)
         if not bool(flagged.any()):
             return
-        self.pixel_mask = flagged.get().astype(np.uint32)
-        self.corrector = CUDAHotPixelCorrector(self.pixel_mask, self._method)
-        self.metadata["pixel_mask_source"] = (f"{int(flagged.sum())} pixels at {np.iinfo(self.dtype).max} in every "
-                                              "pattern of the first batch (no mask announced)")
+        pixel_mask = flagged.get().astype(np.uint32)
+        corrector = CUDAHotPixelCorrector(pixel_mask, self._method)
+        source_note = (f"{int(flagged.sum())} pixels at {np.iinfo(self.dtype).max} in every "
+                       "pattern of the first batch (no mask announced)")
+        with self.lock:
+            self.pixel_mask = pixel_mask
+            self.corrector = corrector
+            self.metadata["pixel_mask_source"] = source_note
+
+    def _encode_chunk(self, batch, *, blocks, ready_scans, appended_bytes, keeps_total):
+        """Encode one contiguous batch into a retained Chunk without holding ``self.lock``."""
+        scratch = object.__new__(StreamedCounts)
+        scratch.shape = self.shape
+        scratch.dtype = self.dtype
+        scratch.device = self.device
+        scratch.valid_pixels = self.source.valid_pixels
+        scratch.valid = self.source.valid
+        scratch.encoding = self.source.encoding
+        scratch.decoding = self.source.decoding
+        scratch.kernels = self.source.kernels
+        scratch.chunks = []
+        scratch.is_released = False
+        scratch.ready_scans = ready_scans
+        scratch.released_scans = 0
+        scratch.spatial_index = self.source.spatial_index
+        scratch._detector_total = (
+            cp.zeros(self.detector_shape, cp.uint64)
+            if (keeps_total and ready_scans > 0)
+            else None
+        )
+        scratch._parked = None
+        scratch._blocks = blocks
+        scratch._appended_bytes = appended_bytes
+        scratch.load_metrics = {"encode_seconds": 0.0, "index_seconds": 0.0}
+        scratch.append(batch)
+        return (
+            scratch.chunks[0],
+            scratch._detector_total,
+            scratch.load_metrics["encode_seconds"],
+            scratch.load_metrics["index_seconds"],
+            scratch._blocks,
+            scratch._appended_bytes,
+        )
+
+    def _drain_inflight(self, *, sync: bool = False) -> None:
+        """Release in-flight batch buffers whose queued GPU copies have completed."""
+        if sync:
+            if self._inflight:
+                self._inflight[-1][0].synchronize()
+                self._inflight.clear()
+            return
+        while self._inflight and self._inflight[0][0].done:
+            self._inflight.popleft()
+        if len(self._inflight) >= 4:
+            self._inflight[0][0].synchronize()
+            self._inflight.popleft()
 
     def _add(self, first_image_id: int, patterns) -> None:
-        if self.source.is_released:
-            raise ValueError("This live acquisition was released; start another acquisition.")
-        if first_image_id != self.received:
-            raise ValueError(
-                f"Expected image {self.received}, got a batch starting at {first_image_id}: "
-                "batches must arrive in scan order without gaps or repeats."
+        with self.lock:
+            if self.source.is_released:
+                raise ValueError("This live acquisition was released; start another acquisition.")
+            if first_image_id != self.received:
+                raise ValueError(
+                    f"Expected image {self.received}, got a batch starting at {first_image_id}: "
+                    "batches must arrive in scan order without gaps or repeats."
+                )
+            received = self.received
+            staging = self.staging
+            staged = self.staged
+            ready_scans = self.source.ready_scans
+            blocks = self.source._blocks
+            appended_bytes = self.source._appended_bytes
+            keeps_total = self.source.spatial_index and (
+                self.source._detector_total is not None or not ready_scans
             )
+            needs_mask = received == 0 and self.pixel_mask is None
+            corrector = self.corrector
+
         raw = cp.asarray(patterns)
         if raw.dtype != self.dtype or raw.ndim != 3 or raw.shape[1:] != self.detector_shape:
             raise ValueError(
@@ -164,42 +230,98 @@ class LiveEncoder:
         if raw.device.id != self.device:
             raise ValueError(f"Batch is on cuda:{raw.device.id}; this acquisition lives on cuda:{self.device}.")
         count = raw.shape[0]
-        if self.received + count > self.total:
+        if received + count > self.total:
             raise ValueError(f"Batch overruns the {self.total}-pattern scan.")
-        with cp.cuda.Device(self.device):
-            raw = cp.ascontiguousarray(raw)
-            if self.received == 0 and self.pixel_mask is None:
-                self._mask_flagged_pixels(raw)
-            self.corrector.apply(raw)
-            offset = 0
-            while offset < count:
-                if self.staged == 0 and count - offset >= self.CHUNK_PATTERNS:
-                    # whole chunks of a large batch are encoded where they are, without a copy
-                    whole = (count - offset) // self.CHUNK_PATTERNS * self.CHUNK_PATTERNS
-                    self.source.append(raw[offset:offset + whole])
-                    offset += whole
-                    continue
-                if self.staging is None:
-                    self.staging = cp.empty((self.CHUNK_PATTERNS, *self.detector_shape), self.dtype)
-                take = min(count - offset, self.CHUNK_PATTERNS - self.staged)
-                self.staging[self.staged:self.staged + take] = raw[offset:offset + take]
-                self.staged += take
-                offset += take
-                if self.staged == self.CHUNK_PATTERNS:
-                    self._encode_staged()
-            if self.received + count == self.total and self.staged:
-                self._encode_staged()
-            # The batch may belong to another thread's stream (a receiver's buffer, freed when the caller drops
-            # it): the queued correction and staging copy must have read it before add returns, or the memory
-            # pool can hand the block back to that stream and the next batch overwrites it mid-copy.
-            cp.cuda.get_current_stream().synchronize()
-        self.received += count
 
-    def _encode_staged(self) -> None:
-        """Encode the staged patterns as one chunk; the next chunk stages into a new buffer."""
-        self.source.append(self.staging[:self.staged])
-        # append only queues work on this stream; a new buffer keeps the queued encode's input intact
-        self.staging, self.staged = None, 0
+        self._drain_inflight()
+        raw = cp.ascontiguousarray(raw)
+        if needs_mask:
+            self._mask_flagged_pixels(raw)
+            corrector = self.corrector
+        corrector.apply(raw)
+
+        # Stage and encode outside self.lock so concurrent viewers (frame/masked_sum/snapshot)
+        # never block behind ~30 ms ANS chunk encodes. Writes only touch staging[staged:],
+        # leaving the published prefix staging[:self.staged] immutable.
+        encoded_chunks = []
+        offset = 0
+        while offset < count:
+            if staged == 0 and count - offset >= self.CHUNK_PATTERNS:
+                # whole chunks of a large batch are encoded where they are, without a copy
+                whole = (count - offset) // self.CHUNK_PATTERNS * self.CHUNK_PATTERNS
+                chunk, chunk_total, enc_s, idx_s, blocks, appended_bytes = self._encode_chunk(
+                    raw[offset:offset + whole],
+                    blocks=blocks,
+                    ready_scans=ready_scans,
+                    appended_bytes=appended_bytes,
+                    keeps_total=keeps_total,
+                )
+                encoded_chunks.append((chunk, chunk_total, enc_s, idx_s))
+                ready_scans += whole
+                offset += whole
+                continue
+            if staging is None:
+                staging = cp.empty((self.CHUNK_PATTERNS, *self.detector_shape), self.dtype)
+            take = min(count - offset, self.CHUNK_PATTERNS - staged)
+            staging[staged:staged + take] = raw[offset:offset + take]
+            staged += take
+            offset += take
+            if staged == self.CHUNK_PATTERNS:
+                chunk, chunk_total, enc_s, idx_s, blocks, appended_bytes = self._encode_chunk(
+                    staging[:staged],
+                    blocks=blocks,
+                    ready_scans=ready_scans,
+                    appended_bytes=appended_bytes,
+                    keeps_total=keeps_total,
+                )
+                encoded_chunks.append((chunk, chunk_total, enc_s, idx_s))
+                ready_scans += staged
+                staging, staged = None, 0
+        if received + count == self.total and staged:
+            chunk, chunk_total, enc_s, idx_s, blocks, appended_bytes = self._encode_chunk(
+                staging[:staged],
+                blocks=blocks,
+                ready_scans=ready_scans,
+                appended_bytes=appended_bytes,
+                keeps_total=keeps_total,
+            )
+            encoded_chunks.append((chunk, chunk_total, enc_s, idx_s))
+            ready_scans += staged
+            staging, staged = None, 0
+
+        # Track completion of queued staging copies via a CUDA Event instead of a blocking
+        # stream.synchronize(): keeping raw referenced until the event finishes prevents CuPy's
+        # pool from handing its block to another thread's stream mid-copy.
+        copy_event = None
+        if staged:
+            copy_event = cp.cuda.Event()
+            copy_event.record()
+            self._inflight.append((copy_event, raw))
+
+        with self.lock:
+            if self.source.is_released:
+                raise ValueError("This live acquisition was released; start another acquisition.")
+            for chunk, chunk_total, enc_s, idx_s in encoded_chunks:
+                self.source.chunks.append(chunk)
+                self.source.ready_scans += chunk.scans
+                if chunk_total is not None:
+                    if self.source._detector_total is not None:
+                        self.source._detector_total = self.source._detector_total + chunk_total
+                    elif self.source.released_scans == 0 and self.source.ready_scans == chunk.scans:
+                        self.source._detector_total = chunk_total
+                self.source.load_metrics["encode_seconds"] += enc_s
+                self.source.load_metrics["index_seconds"] += idx_s
+            if encoded_chunks:
+                self.source._blocks = blocks
+                self.source._appended_bytes = appended_bytes
+            self.staging, self.staged = staging, staged
+            self.received += count
+            if encoded_chunks or copy_event is None:
+                updated = cp.cuda.Event()
+                updated.record()
+                self.updated = updated
+            else:
+                self.updated = copy_event
 
     def finish(self) -> Dataset4dstem:
         """Return the completed acquisition as the dataset ``io.load`` returns for the same counts."""
@@ -220,6 +342,9 @@ class LiveEncoder:
             **arrays.correction_metadata(self.corrector.record),
             load_timings={"resident_ready_seconds": time.perf_counter() - self.started},
         )
+        with self._add_lock, self.lock:
+            with cp.cuda.Device(self.device):
+                self._drain_inflight(sync=True)
         return Dataset4dstem(self.source, metadata)
 
     def detector_session(self):
@@ -235,7 +360,9 @@ class LiveEncoder:
 
     def release(self) -> None:
         """Free the resident counts of an acquisition that will not be finished."""
-        with self.lock:
+        with self._add_lock, self.lock:
+            with cp.cuda.Device(self.device):
+                self._drain_inflight(sync=True)
             self.staging, self.staged = None, 0
             self.source.release()
 

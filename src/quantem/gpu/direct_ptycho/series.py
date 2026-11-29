@@ -9,6 +9,7 @@ Live's work and Live reuses the series run's work.
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,7 @@ import numpy as np
 import yaml
 
 from quantem.gpu import screening
+from quantem.gpu.io.dataset import Dataset4dstem
 from quantem.gpu.formats import dataset_yaml
 from quantem.gpu.direct_ptycho.contract import check_refinement
 from quantem.gpu.direct_ptycho.persistence import FIT_SCHEMA, RESULT_SCHEMA, SCREEN_ACQUISITION_SCHEMA
@@ -196,25 +198,43 @@ def run_series(
                     verbose=False,
                 )
             detector_sampling_mrad = direct.detector_sampling_mrad
-        if not fixed_probe:
-            write_fit_metadata(screen_path, settings, result, detector_sampling_mrad)
-        # one float32 stack whatever array type the backend's phase is
-        phases.append(np.asarray(host_array(result.phase), dtype=np.float32))
-        bright_field, dark_field = virtual_images(
-            screen_path,
-            source,
-            backend=backend,
-            # the rotation the reconstruction used, estimated or recorded, with its detector axes
-            scan_detector_rotation_deg=float(result.scan_detector_rotation_deg),
-            scan_detector_rotation_flipped=bool(result.scan_detector_rotation_flipped),
-        )
+            if not fixed_probe:
+                write_fit_metadata(screen_path, settings, result, detector_sampling_mrad)
+            # Derive virtual images from the resident dataset before closing DirectPtycho to avoid re-reading HDF5.
+            resident_data = getattr(direct, "_data", None)
+            virtual_source: Path | Dataset4dstem = source
+            if (
+                isinstance(resident_data, Dataset4dstem)
+                and resident_data.ndim == 4
+                and resident_data.metadata.get("source_path")
+                and resident_data.device is not None
+                and resident_data.device.type in ("cuda", "mps")
+                and backend in ("auto", resident_data.device.type)
+            ):
+                virtual_source = resident_data
+            bright_field, dark_field = virtual_images(
+                screen_path,
+                virtual_source,
+                backend=backend,
+                # the rotation the reconstruction used, estimated or recorded, with its detector axes
+                scan_detector_rotation_deg=float(result.scan_detector_rotation_deg),
+                scan_detector_rotation_flipped=bool(result.scan_detector_rotation_flipped),
+            )
+            # one float32 stack whatever array type the backend's phase is
+            phase_host = np.asarray(host_array(result.phase), dtype=np.float32)
+            result_aberrations = dict(result.aberrations)
+            result_loss = None if result.loss is None else float(result.loss)
+            result_reused = bool(result.reused)
+            del result
+        _release_gpu_memory()
+        phases.append(phase_host)
         bright_fields.append(bright_field)
         dark_fields.append(dark_field)
         if fixed_probe:
             aberrations = dict(reference_aberrations)
         else:
             fitted = saved_fit(screen_path)
-            aberrations = dict(fitted["aberrations"] if fitted is not None else result.aberrations)
+            aberrations = dict(fitted["aberrations"] if fitted is not None else result_aberrations)
         records.append(
             {
                 "frame": frame,
@@ -222,8 +242,8 @@ def run_series(
                 "C10 (nm)": float(aberrations["C10_nm"]),
                 "C12 (nm)": float(aberrations["C12_nm"]),
                 "phi12 (deg)": float(aberrations["phi12_deg"]),
-                "loss": None if result.loss is None else float(result.loss),
-                "result": "saved" if result.reused else "computed",
+                "loss": result_loss,
+                "result": "saved" if result_reused else "computed",
             }
         )
     return DirectPtychoSeriesResult(
@@ -531,9 +551,26 @@ def saved_fit(screen_path: Path) -> dict[str, object] | None:
     return None
 
 
+def _release_gpu_memory() -> None:
+    """Return cached CuPy and PyTorch CUDA allocator blocks between frames."""
+    cp = sys.modules.get("cupy")
+    if cp is not None:
+        try:
+            cp.get_default_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def virtual_images(
     screen_path: Path,
-    source: Path,
+    source: Path | Dataset4dstem,
     *,
     backend: str,
     scan_detector_rotation_deg: float,

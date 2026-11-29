@@ -61,7 +61,7 @@ def plot_trials(result, selection: str, *, axsize: tuple[float, float] = (4.5, 4
     ``sampling`` names the output factor in the title (``"4× auto"``); by default the result's factor.
     """
     import matplotlib.pyplot as plt
-    from quantem.core.visualization import show_2d
+    from quantem.gpu.display._compat import show_2d
 
     phase = host_array(result.phase)
     records = result.trial_records

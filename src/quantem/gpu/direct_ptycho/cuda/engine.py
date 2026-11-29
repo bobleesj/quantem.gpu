@@ -503,7 +503,6 @@ class DirectEngine:
         self._pk_buffer = cp.empty((num_bright_field_pixels,), dtype=cp.complex64)
         self._sum_buffer = cp.empty((ny, nx), dtype=cp.float32)
         self._sumsq_buffer = cp.empty((ny, nx), dtype=cp.float32)
-        cp.get_default_memory_pool().free_all_blocks()
 
     # =====================================================================
     #  Reconstruction

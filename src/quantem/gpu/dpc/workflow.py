@@ -60,9 +60,26 @@ def center_of_mass(data, scan_shape=None, mask=None):
         raise ValueError(
             f"scan_shape={(scan_rows, scan_cols)} does not match {com_row.size} detector frames."
         )
-    com_row = np.asarray(com_row, dtype=np.float32) - float(np.mean(com_row))
-    com_col = np.asarray(com_col, dtype=np.float32) - float(np.mean(com_col))
-    return com_row.reshape(scan_rows, scan_cols), com_col.reshape(scan_rows, scan_cols)
+    com_row = np.asarray(com_row, dtype=np.float32).reshape(scan_rows, scan_cols)
+    com_col = np.asarray(com_col, dtype=np.float32).reshape(scan_rows, scan_cols)
+    # Empty frames (zero counts) report (0, 0) from the detector backend; exclude them from
+    # the mean and leave them at 0.0 instead of injecting a negative origin spike.
+    if np.any((com_row == 0.0) & (com_col == 0.0)):
+        total_mask = np.ones(session.detector_shape, dtype=bool) if mask is None else mask
+        total = np.asarray(session.masked_sum(total_mask)).reshape(scan_rows, scan_cols)
+        valid = total != 0
+        if valid.any():
+            mean_row = np.float32(np.mean(com_row[valid]))
+            mean_col = np.float32(np.mean(com_col[valid]))
+            com_row = np.where(valid, com_row - mean_row, np.float32(0.0)).astype(np.float32, copy=False)
+            com_col = np.where(valid, com_col - mean_col, np.float32(0.0)).astype(np.float32, copy=False)
+        else:
+            com_row = np.zeros_like(com_row, dtype=np.float32)
+            com_col = np.zeros_like(com_col, dtype=np.float32)
+    else:
+        com_row = (com_row - np.float32(np.mean(com_row))).astype(np.float32, copy=False)
+        com_col = (com_col - np.float32(np.mean(com_col))).astype(np.float32, copy=False)
+    return com_row, com_col
 
 
 def run(data, scan_shape=None, *, scan_detector_rotation_deg=None, scan_detector_rotation_flipped=False,
@@ -107,31 +124,58 @@ def run(data, scan_shape=None, *, scan_detector_rotation_deg=None, scan_detector
                      scan_detector_rotation_flipped=transposed, elapsed_s=elapsed_s)
 
 
-def integrate(com_row, com_col):
+def integrate(com_row, com_col, *, boundary: str = "periodic"):
     """Integrate scan-frame gradients without an implicit polarity reversal.
 
     Uses frequencies in cycles per scan pixel and the inverse-gradient factor
-    ``-1j / (2*pi)``. A known positive scalar field is recovered from its
-    gradient with positive sign and unit gain. The result is zero mean.
+    ``-1j / (2*pi)`` in float32/complex64 ``rfft2``/``irfft2``, with even-length
+    Nyquist frequencies zeroed so the spectral derivative operator stays skew-Hermitian.
+    A known positive scalar field is recovered from its gradient with positive sign
+    and unit gain. The result is zero mean.
     Units are input-vector units times scan pixels, not calibrated radians;
     physical phase requires detector-angle, scan-spacing and wavelength factors.
+
+    ``boundary="periodic"`` (default) integrates directly on the scan grid.
+    ``boundary="neumann"`` applies mirror padding (``com_row`` odd in row / even in col,
+    ``com_col`` even in row / odd in col) before integration and crops back to ``[:H, :W]``
+    to eliminate periodic wrap-around on non-periodic fields.
 
     Computed where the gradients are: NumPy arrays on the host give a NumPy
     image, CuPy arrays give a CuPy image on their GPU (the same formula).
     """
+    if boundary not in ("periodic", "neumann"):
+        raise ValueError(f"boundary must be 'periodic' or 'neumann', got {boundary!r}.")
     xp = _array_module(com_row)
-    spectrum_row = xp.fft.fft2(com_row.astype(xp.float32))
-    spectrum_col = xp.fft.fft2(com_col.astype(xp.float32))
-    k_row, k_col = xp.meshgrid(
-        xp.fft.fftfreq(com_row.shape[0]).astype(xp.float32),
-        xp.fft.fftfreq(com_row.shape[1]).astype(xp.float32),
-        indexing="ij",
-    )
-    k_squared = k_row ** 2 + k_col ** 2
+    orig_rows, orig_cols = com_row.shape
+    grad_row = com_row.astype(xp.float32, copy=False)
+    grad_col = com_col.astype(xp.float32, copy=False)
+    if boundary == "neumann":
+        # Even-reflected potential has odd normal derivative and even tangential derivative.
+        grad_row = xp.concatenate((grad_row, -grad_row[::-1, :]), axis=0)
+        grad_row = xp.concatenate((grad_row, grad_row[:, ::-1]), axis=1)
+        grad_col = xp.concatenate((grad_col, grad_col[::-1, :]), axis=0)
+        grad_col = xp.concatenate((grad_col, -grad_col[:, ::-1]), axis=1)
+    rows, cols = grad_row.shape
+    spectrum_row = xp.fft.rfft2(grad_row)
+    spectrum_col = xp.fft.rfft2(grad_col)
+    k_row = xp.fft.fftfreq(rows).astype(xp.float32)
+    k_col = xp.fft.rfftfreq(cols).astype(xp.float32)
+    k_squared = k_row[:, None] ** 2 + k_col[None, :] ** 2
     k_squared[0, 0] = 1.0
-    phase_fft = (-1j / (2 * np.pi)) * (k_row * spectrum_row + k_col * spectrum_col) / k_squared
-    phase_fft[0, 0] = 0
-    phase = xp.real(xp.fft.ifft2(phase_fft)).astype(xp.float32)
+    if rows % 2 == 0:
+        k_row[rows // 2] = 0.0
+    if cols % 2 == 0:
+        k_col[cols // 2] = 0.0
+    scale = xp.complex64(-1j / (2.0 * np.pi))
+    phase_fft = (
+        scale
+        * (k_row[:, None] * spectrum_row + k_col[None, :] * spectrum_col)
+        / k_squared
+    ).astype(xp.complex64, copy=False)
+    phase_fft[0, 0] = 0.0
+    phase = xp.fft.irfft2(phase_fft, s=(rows, cols)).astype(xp.float32, copy=False)
+    if boundary == "neumann":
+        phase = phase[:orig_rows, :orig_cols]
     return phase - phase.mean()
 
 

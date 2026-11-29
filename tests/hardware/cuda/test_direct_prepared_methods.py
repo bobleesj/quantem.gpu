@@ -330,3 +330,17 @@ def test_phase_solve_matches_lu_at_every_alias_count():
         system[:, diagonal, diagonal] += penalty
         expected = cp.linalg.solve(system, rhs[..., None])[..., 0]
         assert float(cp.abs(solved - expected).max()) <= 1e-6 * float(cp.abs(expected).max()), aliases
+
+
+def test_wave_nonfinite_raises_and_phase_skips_amplitude_spectrum():
+    """_wave raises on non-finite input and accepts None log-amplitude spectrum for phase-only solves."""
+    import pytest
+    from quantem.gpu.direct_ptycho.cuda.direct import _wave
+
+    phase_spec = cp.zeros((16, 16), dtype=cp.complex64)
+    wave, _ = _wave([None, phase_spec], 1.0)
+    cp.testing.assert_array_equal(wave, cp.ones((16, 16), dtype=cp.complex64))
+
+    bad_spec = cp.full((16, 16), cp.nan, dtype=cp.complex64)
+    with pytest.raises(ValueError, match="Direct inversion diverged"):
+        _wave([None, bad_spec], 1.0)

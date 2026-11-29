@@ -20,13 +20,6 @@ source = source.replace(
 source = source.replace(
     "direct_chi_full(kxv,kyv,wl,coefficients+b*28)", "chi_k[b * 256 + k - k0]"
 )
-kernel = cp.RawKernel(
-    source + "\n// Independent module for cache allocation experiment.\n",
-    "thick_fit_batch",
-)
-kernel.preferred_shared_memory_carveout = 50
-
-
 base_source = source
 source = base_source.replace(
     "    // per parameter set:",

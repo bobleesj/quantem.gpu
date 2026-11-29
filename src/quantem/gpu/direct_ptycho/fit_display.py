@@ -128,7 +128,7 @@ def _show_fit_region(image, scan_region, scan_shape, *, width: float, final: boo
     """Show full fields above matching fit-region zooms under one contrast scale."""
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
-    from quantem.core.visualization import show_2d
+    from quantem.gpu.display._compat import show_2d
     from quantem.gpu.display._layout import panel_figure, scalebar
     from quantem.gpu.direct_ptycho.results import _phase_title, host_array
 

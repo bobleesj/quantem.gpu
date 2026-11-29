@@ -130,7 +130,7 @@ def show(
     ...               save="detector-images.png")  # doctest: +SKIP
     """
     import matplotlib.pyplot as plt
-    from quantem.core.visualization import show_2d
+    from quantem.gpu.display._compat import show_2d
 
     width = panel_inches(size)
     columns = resolve_columns(4, columns=columns, rows=rows)

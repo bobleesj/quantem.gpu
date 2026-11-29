@@ -17,6 +17,7 @@ again at 2.885 Å). The plain correlation over the whole band (the least-squares
 the position to 1/100 px. Each pair's confidence is the lesser of the coarse part's lead over its next region and the
 fine parts' lead over the next lattice image."""
 
+from functools import lru_cache
 from types import SimpleNamespace
 
 import numpy as np
@@ -152,7 +153,104 @@ def harmonics(lattice):
     return list(first) + second
 
 
-def register_spectra(reference, moving, masks, sampling_A, reach_A, *, coarse_A=3.0, fine_A=5.0, upsample=100):
+def _registration_plan(shape, masks, sampling_A, reach_A, coarse_A, device, dtype):
+    """Precompute pair-invariant masks and frequency grids shared across all pairs in a series."""
+    rows = _signed_shifts(shape[0], device)
+    cols = _signed_shifts(shape[1], device)
+    q_row = _fftfreq_1d(shape[0], float(sampling_A[0]), dtype, device)[:, None]
+    q_col = _fftfreq_1d(shape[1], float(sampling_A[1]), dtype, device)[None, :]
+    slow = masks[-1] & (q_row**2 + q_col**2 < 1 / coarse_A**2)
+    all_masks = torch.stack([slow, *masks])
+    masks_stack = all_masks[1:]
+    band = masks_stack.any(0)
+    within = ((rows[:, None] * sampling_A[0]) ** 2 + (cols[None, :] * sampling_A[1]) ** 2) < reach_A**2
+    names = [f"layer {index}" for index in range(len(masks) - 1)] + ["aperiodic"]
+    return SimpleNamespace(
+        rows=rows,
+        cols=cols,
+        all_masks=all_masks,
+        masks_stack=masks_stack,
+        band=band,
+        within=within,
+        names=names,
+    )
+
+
+def _register_spectra_tensors(reference, moving, masks, sampling_A, reach_A, *, coarse_A=3.0, fine_A=5.0, upsample=100, _plan=None):
+    """Run register_spectra entirely on GPU and return ``(plan, scalars_1d_float64)`` without a host sync."""
+    cross = moving * reference.conj()
+    shape = cross.shape
+    plan = _plan or _registration_plan(shape, masks, sampling_A, reach_A, coarse_A, cross.device, cross.real.dtype)
+    rows, cols = plan.rows, plan.cols
+    n_cols = shape[1]
+    distance = lambda centre: ((rows[:, None] - centre[0]) * sampling_A[0]) ** 2 + ((cols[None, :] - centre[1]) * sampling_A[1]) ** 2
+
+    cross_abs = cross.abs()
+    all_masks = plan.all_masks
+    # Per-mask 2D .sum() preserves exact float32 reduction order (bit-for-bit confidence parity).
+    weights_all = torch.stack([(cross_abs * mask).sum().clamp(min=1e-30) for mask in all_masks])
+    all_maps = torch.fft.ifft2(cross * all_masks).real * (shape[0] * shape[1]) / weights_all[:, None, None]
+    coarse_map = all_maps[0]
+    maps = all_maps[1:]
+    within = plan.within
+
+    coarse_index = torch.argmax(masked(coarse_map, within))
+    coarse_r = torch.take(rows, torch.div(coarse_index, n_cols, rounding_mode="floor"))
+    coarse_c = torch.take(cols, coarse_index % n_cols)
+    # the coarse runner-up: the best coarse peak at least 2 fine_A away, a second place the features could fit
+    far = within & (distance((coarse_r, coarse_c)) > (2 * fine_A) ** 2)
+    coarse_second_t = masked(coarse_map, far).max()
+
+    # Preserve exact left-to-right float32 sum order across parts.
+    total = maps[0]
+    for index in range(1, maps.shape[0]):
+        total = total + maps[index]
+    near = distance((coarse_r, coarse_c)) < fine_A**2
+    scored = masked(total, near)
+    fine_index = torch.argmax(scored)
+    peak_r = torch.take(rows, torch.div(fine_index, n_cols, rounding_mode="floor"))
+    peak_c = torch.take(cols, fine_index % n_cols)
+    # the fine runner-up: the best summed score at least 1.5 Å from the chosen peak within the window
+    second = torch.argmax(masked(scored, distance((peak_r, peak_c)) > 1.5**2))
+    runner_r = torch.take(rows, torch.div(second, n_cols, rounding_mode="floor"))
+    runner_c = torch.take(cols, second % n_cols)
+
+    shift_r, shift_c = _refine_tensor(cross * plan.band, peak_r, peak_c, upsample)
+    dft_parts = _dft_at_masks(cross, plan.masks_stack, shift_r, shift_c) / weights_all[1:]
+    coarse_val = torch.take(coarse_map, coarse_index)
+    best_parts = masked(maps, within).amax(dim=(-2, -1))
+    margin_diff = torch.take(total, fine_index) - torch.take(total, second)
+
+    scalars = torch.cat([
+        torch.stack([
+            shift_r,
+            shift_c,
+            runner_r.double(),
+            runner_c.double(),
+            coarse_val.double(),
+            coarse_second_t.double(),
+            margin_diff.double(),
+        ]),
+        dft_parts.double(),
+        best_parts.double(),
+    ])
+    return plan, scalars
+
+
+def _unpack_registration(plan, scalars):
+    """Convert one pair's host scalar list into the public registration result."""
+    n_parts = len(plan.names)
+    shift = (scalars[0], scalars[1])
+    runner_up = (scalars[2], scalars[3])
+    values = {name: scalars[7 + index] for index, name in enumerate(plan.names)}
+    values["coarse"] = scalars[4]
+    best = {name: scalars[7 + n_parts + index] for index, name in enumerate(plan.names)}
+    best["coarse_second"] = scalars[5]
+    margin = scalars[6] / n_parts
+    return SimpleNamespace(shift_px=shift, parts=values, best=best, runner_up_px=runner_up, margin=margin)
+
+
+def register_spectra(reference, moving, masks, sampling_A, reach_A, *, coarse_A=3.0, fine_A=5.0, upsample=100, _plan=None):
     """register on two prepared spectra, coarse to fine: shift_px (row, col) with moving(r) =
     reference(r - shift), parts each part's normalised correlation there (1 a perfect match, 0
     none), best each part's highest within reach, runner_up_px the best summed peak at least 1.5 Å
@@ -163,55 +261,69 @@ def register_spectra(reference, moving, masks, sampling_A, reach_A, *, coarse_A=
     the frames. Fine: within fine_A of it every part's correlation, each divided by its own Σ|cross|
     so a perfect match scores 1, summed; the layers choose among lattice images 2.9 Å apart there.
     Exact: the plain correlation over the whole band near that peak, by a matrix DFT to 1/upsample px."""
-    cross = moving * reference.conj()
-    shape = cross.shape
-    rows = torch.fft.fftfreq(shape[0], 1 / shape[0], device=cross.device)  # signed pixel shifts
-    cols = torch.fft.fftfreq(shape[1], 1 / shape[1], device=cross.device)
-    distance = lambda centre: ((rows[:, None] - centre[0]) * sampling_A[0]) ** 2 + ((cols[None, :] - centre[1]) * sampling_A[1]) ** 2
-    q_row, q_col = frequencies(cross, sampling_A)
-    slow = masks[-1] & (q_row**2 + q_col**2 < 1 / coarse_A**2)
-    coarse_map = torch.fft.ifft2(cross * slow).real * (shape[0] * shape[1]) / (cross.abs() * slow).sum().clamp(min=1e-30)
-    within = distance((0.0, 0.0)) < reach_A**2
-    coarse_index = int(torch.argmax(masked(coarse_map, within)))
-    coarse = (float(rows[coarse_index // shape[1]]), float(cols[coarse_index % shape[1]]))
-    # the coarse runner-up: the best coarse peak at least 2 fine_A away, a second place the features could fit
-    far = within & (distance(coarse) > (2 * fine_A) ** 2)
-    coarse_second = float(masked(coarse_map, far).max())
-    weights = [(cross.abs() * mask).sum().clamp(min=1e-30) for mask in masks]
-    maps = [torch.fft.ifft2(cross * mask).real * (shape[0] * shape[1]) / weight for mask, weight in zip(masks, weights)]
-    total = sum(maps)
-    near = distance(coarse) < fine_A**2
-    scored = masked(total, near)
-    fine_index = int(torch.argmax(scored))
-    peak = (float(rows[fine_index // shape[1]]), float(cols[fine_index % shape[1]]))
-    # the fine runner-up: the best summed score at least 1.5 Å from the chosen peak within the window
-    second = int(torch.argmax(masked(scored, distance(peak) > 1.5**2)))
-    runner_up = (float(rows[second // shape[1]]), float(cols[second % shape[1]]))
-    band = torch.stack(masks).any(0)
-    shift = refine(cross * band, peak, upsample)
-    names = [f"layer {index}" for index in range(len(masks) - 1)] + ["aperiodic"]
-    values = {name: float(dft_at(cross * mask, shift) / weight) for name, mask, weight in zip(names, masks, weights)}
-    values["coarse"] = float(coarse_map.flatten()[coarse_index])
-    best = {name: float(masked(part, within).max()) for name, part in zip(names, maps)}
-    best["coarse_second"] = coarse_second
-    margin = float(total.flatten()[fine_index] - total.flatten()[second]) / len(masks)
-    return SimpleNamespace(shift_px=shift, parts=values, best=best, runner_up_px=runner_up, margin=margin)
+    plan, scalars = _register_spectra_tensors(
+        reference, moving, masks, sampling_A, reach_A,
+        coarse_A=coarse_A, fine_A=fine_A, upsample=upsample, _plan=_plan,
+    )
+    return _unpack_registration(plan, scalars.cpu().tolist())
 
 
 def masked(values, keep):
     """values where keep, -inf elsewhere: a maximum taken only over keep."""
-    return torch.where(keep, values, torch.full_like(values, -torch.inf))
+    return torch.where(keep, values, -torch.inf)
+
+
+def _dft_at_masks(cross, masks_stack, shift_r, shift_c):
+    """Evaluate dft_at(cross * mask, (shift_r, shift_c)) for every mask in one GPU pass."""
+    rows, cols = cross.shape
+    k_row = _fftfreq_double(rows, cross.device)
+    k_col = _fftfreq_double(cols, cross.device)
+    phase_row = torch.exp(2j * torch.pi * k_row * shift_r)
+    phase_col = torch.exp(2j * torch.pi * k_col * shift_c)
+    # Separable 1D phase factors evaluated once, shared across all part masks.
+    phased = (cross.to(torch.complex128) * (phase_row[:, None] * phase_col[None, :])).real
+    return (phased * masks_stack).sum(dim=(-2, -1))
 
 
 def dft_at(spectrum, shift):
     """Σ_q spectrum(q) exp(2πi q·shift), real part: the correlation at a sub-pixel shift (px), each part's score
     at the refined shift without an upsampled map of the whole correlation."""
     rows, cols = spectrum.shape
-    k_row = torch.fft.fftfreq(rows, device=spectrum.device).double()
-    k_col = torch.fft.fftfreq(cols, device=spectrum.device).double()
+    k_row = _fftfreq_double(rows, spectrum.device)
+    k_col = _fftfreq_double(cols, spectrum.device)
     phase_row = torch.exp(2j * torch.pi * k_row * shift[0])
     phase_col = torch.exp(2j * torch.pi * k_col * shift[1])
     return (phase_row @ spectrum.to(torch.complex128) @ phase_col).real
+
+
+def _refine_tensor(spectrum, peak_r, peak_c, upsample, reach=1.5, coarse=10):
+    """Two-pass matrix-DFT peak refinement kept entirely on GPU tensors (zero intermediate syncs)."""
+    span, step = round(reach * upsample), upsample // coarse
+    units = _arange_int(-span, span + 1, step, spectrum.device)
+    offsets = _arange_int(-step, step + 1, 1, spectrum.device)
+    spectrum_128 = spectrum.to(torch.complex128)
+    best_r, best_c = _upsampled_max_tensor(spectrum_128, peak_r, peak_c, upsample, units, units)
+    best_r, best_c = _upsampled_max_tensor(
+        spectrum_128, peak_r, peak_c, upsample, best_r + offsets, best_c + offsets
+    )
+    return peak_r.double() + best_r.double() / upsample, peak_c.double() + best_c.double() / upsample
+
+
+def _upsampled_max_tensor(spectrum_128, peak_r, peak_c, upsample, row_units, col_units):
+    """GPU-resident upsampled_max returning 0-d integer offset tensors without a host sync."""
+    rows, cols = spectrum_128.shape
+    k_row = _fftfreq_double(rows, spectrum_128.device)
+    k_col = _fftfreq_double(cols, spectrum_128.device)
+    row_kernel = torch.exp(2j * torch.pi * (peak_r + row_units.double() / upsample)[:, None] * k_row[None, :])
+    col_kernel = torch.exp(2j * torch.pi * k_col[:, None] * (peak_c + col_units.double() / upsample)[None, :])
+    fine = (row_kernel @ spectrum_128 @ col_kernel).real
+    power_row = _hann_power(rows, spectrum_128.device)
+    power_col = _hann_power(cols, spectrum_128.device)
+    # power_row and power_col are purely real, so Re(K @ p) == K.real @ p without complex128 casts.
+    fine = fine / ((row_kernel.real @ power_row)[:, None] * (power_col @ col_kernel.real)[None, :])
+    index = fine.argmax()
+    n_cols = len(col_units)
+    return torch.take(row_units, torch.div(index, n_cols, rounding_mode="floor")), torch.take(col_units, index % n_cols)
 
 
 def refine(spectrum, peak, upsample, reach=1.5, coarse=10):
@@ -224,11 +336,10 @@ def refine(spectrum, peak, upsample, reach=1.5, coarse=10):
     flat correlation (a pair matched to a wrong region, which drift rejects) can stop on another
     local maximum. Offsets are counted in whole units of 1/upsample px, so the shift is exactly
     peak plus a multiple of 1/upsample."""
-    span, step = round(reach * upsample), upsample // coarse
-    units = torch.arange(-span, span + 1, step, device=spectrum.device)
-    best = upsampled_max(spectrum, peak, upsample, units, units)
-    best = upsampled_max(spectrum, peak, upsample, *(torch.arange(centre - step, centre + step + 1, device=spectrum.device) for centre in best))
-    return (peak[0] + best[0] / upsample, peak[1] + best[1] / upsample)
+    peak_r = torch.as_tensor(peak[0], dtype=torch.float64, device=spectrum.device)
+    peak_c = torch.as_tensor(peak[1], dtype=torch.float64, device=spectrum.device)
+    shift_r, shift_c = _refine_tensor(spectrum, peak_r, peak_c, upsample, reach=reach, coarse=coarse)
+    return tuple(torch.stack([shift_r, shift_c]).cpu().tolist())
 
 
 def upsampled_max(spectrum, peak, upsample, row_units, col_units):
@@ -237,17 +348,45 @@ def upsampled_max(spectrum, peak, upsample, row_units, col_units):
     products (rows, then cols), divided by the Hann windows' own autocorrelation a(t_row) a(t_col):
     two images under one window correlate as a(t) R(t - d), whose peak a(t) pulls toward zero shift
     (0.01 px per 10 px of shift); the quotient peaks at d."""
-    rows, cols = spectrum.shape
-    k_row = torch.fft.fftfreq(rows, device=spectrum.device).double()
-    k_col = torch.fft.fftfreq(cols, device=spectrum.device).double()
-    row_kernel = torch.exp(2j * torch.pi * (peak[0] + row_units.double() / upsample)[:, None] * k_row[None, :])
-    col_kernel = torch.exp(2j * torch.pi * k_col[:, None] * (peak[1] + col_units.double() / upsample)[None, :])
-    fine = (row_kernel @ spectrum.to(torch.complex128) @ col_kernel).real
-    power_row = torch.fft.fft(torch.hann_window(rows, periodic=False, device=spectrum.device).double()).abs().square().to(torch.complex128)
-    power_col = torch.fft.fft(torch.hann_window(cols, periodic=False, device=spectrum.device).double()).abs().square().to(torch.complex128)
-    fine = fine / ((row_kernel @ power_row).real[:, None] * (power_col @ col_kernel).real[None, :])
-    index = int(fine.argmax())
-    return int(row_units[index // len(col_units)]), int(col_units[index % len(col_units)])
+    peak_r = torch.as_tensor(peak[0], dtype=torch.float64, device=spectrum.device)
+    peak_c = torch.as_tensor(peak[1], dtype=torch.float64, device=spectrum.device)
+    best_r, best_c = _upsampled_max_tensor(spectrum.to(torch.complex128), peak_r, peak_c, upsample, row_units, col_units)
+    return tuple(torch.stack([best_r, best_c]).cpu().tolist())
+
+
+@lru_cache(maxsize=64)
+def _fftfreq_1d(size, step, dtype, device):
+    return torch.fft.fftfreq(size, d=step, device=device, dtype=dtype)
+
+
+@lru_cache(maxsize=64)
+def _signed_shifts(size, device):
+    return torch.fft.fftfreq(size, 1 / size, device=device)
+
+
+@lru_cache(maxsize=64)
+def _fftfreq_double(size, device):
+    return torch.fft.fftfreq(size, device=device).double()
+
+
+@lru_cache(maxsize=64)
+def _hann_1d(size, dtype, device):
+    return torch.hann_window(size, periodic=False, dtype=dtype, device=device)
+
+
+@lru_cache(maxsize=8)
+def _hann_2d(rows, cols, dtype, device):
+    return _hann_1d(rows, dtype, device)[:, None] * _hann_1d(cols, dtype, device)
+
+
+@lru_cache(maxsize=64)
+def _hann_power(size, device):
+    return torch.fft.fft(_hann_1d(size, torch.float64, device)).abs().square()
+
+
+@lru_cache(maxsize=32)
+def _arange_int(start, stop, step, device):
+    return torch.arange(start, stop, step, device=device)
 
 
 def frequencies(grid, sampling=(1.0, 1.0)):
@@ -255,8 +394,9 @@ def frequencies(grid, sampling=(1.0, 1.0)):
     q_row (rows, 1) and q_col (1, cols) of the last two axes of grid, unshifted, per unit of sampling, in grid's
     precision and beside its data."""
     rows, cols = grid.shape[-2:]
-    q_row = torch.fft.fftfreq(rows, d=sampling[0], device=grid.device, dtype=grid.real.dtype)
-    q_col = torch.fft.fftfreq(cols, d=sampling[1], device=grid.device, dtype=grid.real.dtype)
+    dtype = grid.real.dtype
+    q_row = _fftfreq_1d(rows, float(sampling[0]), dtype, grid.device)
+    q_col = _fftfreq_1d(cols, float(sampling[1]), dtype, grid.device)
     return q_row[:, None], q_col[None, :]
 
 
@@ -265,5 +405,4 @@ def hann(grid):
     through every frequency: w(r, c) = h(r) h(c) over grid's last two axes, h the Hann window that
     is zero at both ends, in grid's precision and beside its data."""
     rows, cols = grid.shape[-2:]
-    return (torch.hann_window(rows, periodic=False, dtype=grid.real.dtype, device=grid.device)[:, None]
-            * torch.hann_window(cols, periodic=False, dtype=grid.real.dtype, device=grid.device))
+    return _hann_2d(rows, cols, grid.real.dtype, grid.device)

@@ -1,5 +1,6 @@
 """Bounded detector queries on the received part of a live ANS acquisition."""
 
+from collections import OrderedDict
 import copy
 import threading
 from dataclasses import replace
@@ -33,7 +34,10 @@ class LiveDetectorSession:
         self.session = self.source = None
         self.tail = None
         self.last_mask = self.last_image = None
+        self._last_valid_mask = None
         self.last_received = -1
+        self._tail_mask_indices = OrderedDict()
+        self._tail_compute = None
         with cp.cuda.Device(acquisition.device):
             self.stream = cp.cuda.Stream(non_blocking=True)
             self.frame_stream = cp.cuda.Stream(non_blocking=True)
@@ -118,17 +122,41 @@ class LiveDetectorSession:
                 start, sums = self._sum_encoded_suffix(mask, first)
                 flat[start:self.encoded] = sums
                 first = self.encoded
-            valid_mask = np.asarray(mask, dtype=bool) & self.acquisition.source.valid_pixels
+            valid_mask = self._last_valid_mask if unchanged else None
             if self.tail is not None:
                 start = max(first, self.encoded)
                 if start < self.received:
+                    if valid_mask is None:
+                        valid_mask = np.asarray(mask, dtype=bool) & self.acquisition.source.valid_pixels
                     counts = self.tail[start - self.encoded:]
-                    flat[start:self.received] = CudaKernelCompute(counts).masked_sum(valid_mask).reshape(-1)
+                    flat[start:self.received] = self._tail_masked_sum(counts, valid_mask)
             # Reuse only an unchanged acquisition and detector. Never mutate a
             # result already handed to the widget's asynchronous transport.
-            self.last_mask = np.array(mask, copy=True)
+            if not unchanged:
+                self.last_mask = np.array(mask, copy=True)
+                self._last_valid_mask = valid_mask
             self.last_image, self.last_received = result, self.received
             return result
+
+    def _tail_masked_sum(self, counts, valid_mask):
+        """Sum tail patterns while reusing CudaKernelCompute and its GPU mask-index cache."""
+        compute = self._tail_compute
+        if compute is None:
+            compute = CudaKernelCompute(counts)
+            compute._mask_indices = self._tail_mask_indices
+            self._tail_compute = compute
+        else:
+            n_frames = int(counts.shape[0])
+            compute._data = counts
+            compute._frames = counts
+            compute.scan_shape = (1, n_frames)
+            compute.n_frames = n_frames
+            compute._torch = None
+        try:
+            return compute.masked_sum(valid_mask).reshape(-1)
+        finally:
+            # Never pin a retired staging buffer between polls.
+            compute._data = compute._frames = None
 
     def frame(self, index: int):
         """Return a measured DP, or NaN where that position has not arrived or is no longer on the device."""
@@ -161,7 +189,29 @@ class LiveDetectorSession:
 
     def mean_pattern(self):
         """Mean of arrived positions only, with exact integer accumulation."""
-        return self.reduce_frames(range(self.acquisition.received))
+        with self.lock, cp.cuda.Device(self.acquisition.device), self.stream:
+            self._snapshot()
+            if not self.received:
+                return np.full(self.detector_shape, np.nan, np.float32)
+            tail_len = 0 if self.tail is None else int(self.tail.shape[0])
+            has_total = (
+                self.encoded == 0
+                or (
+                    self.source is not None
+                    and self.source._detector_total is not None
+                    and self.source.released_scans == 0
+                )
+            )
+            if has_total and self.encoded + tail_len == self.received:
+                if self.encoded == 0:
+                    values = self.tail.sum(axis=0, dtype=cp.uint64)
+                elif tail_len == 0:
+                    values = self.source._detector_total
+                else:
+                    values = self.source._detector_total + self.tail.sum(axis=0, dtype=cp.uint64)
+                values = values * self.acquisition.source.valid
+                return (values.astype(cp.float64) / self.received).astype(cp.float32).get()
+        return self.reduce_frames(range(self.received))
 
     def reduce_frames(self, indices, mode: str = "mean"):
         """Reduce only acquired positions in the selection; omit missing ones."""
@@ -199,7 +249,9 @@ class LiveDetectorSession:
             if self.session is not None:
                 self.session.close()
             self.session = self.source = self.tail = None
-            self.last_mask = self.last_image = None
+            self.last_mask = self.last_image = self._last_valid_mask = None
+            self._tail_compute = None
+            self._tail_mask_indices.clear()
             self.last_received = -1
             self.received, self.encoded = -1, 0
             self._closed = True

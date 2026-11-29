@@ -32,6 +32,7 @@ import json
 import re
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -584,7 +585,7 @@ class DirectPtychoSeries:
                 damping=_damping_caption(regularization[methods[0]]), enabled=show),
             # What each load did with the detector's flagged pixels, announced once for the series.
             flagged={} if max_frames is None else deque(maxlen=max_frames),
-            capacity=frames, stacks=None, scan=None, views=[], blank=[], frozen=False, count=0, shifts_px=(),
+            capacity=frames, stacks=None, scan=None, views=[], blank=weakref.WeakSet(), frozen=False, count=0, shifts_px=(),
         )
         session = {"kind": type(ptycho), "settings": step.settings, "upsample": factor, "device": device,
                    "regularization": regularization}
@@ -714,9 +715,9 @@ class DirectPtychoSeries:
             name = source.name.removesuffix("_master.h5")
         clock = {}
         began = time.perf_counter()
-        data = source if resident else io.load(source, device=self.session["device"], verbose=False)
-        session = None
+        data = session = objective = reconstructed = band = None
         try:
+            data = source if resident else io.load(source, device=self.session["device"], verbose=False)
             clock["load_s"] = time.perf_counter() - began
             flagged = (hot_pixel_outcome(data.metadata["hot_pixel_correction"])
                        if "hot_pixel_correction" in data.metadata else None)
@@ -781,8 +782,10 @@ class DirectPtychoSeries:
             if self.max_frames is not None:
                 stacks = {"phase_of_mean": phase, **images}
                 shifts_px = (*state.shifts_px, tuple(shift))[window]
+                previous_canvases = step.canvases or {}
                 step.canvases = {key: _window_canvas(stack, np.array(shifts_px), placed,
-                                                    start_index=index + 1 - len(phase))
+                                                    start_index=index + 1 - len(phase),
+                                                    previous=previous_canvases.get(key))
                                  for key, stack in stacks.items()}
             cp.cuda.Device().synchronize()
             clock["align_s"] = time.perf_counter() - began
@@ -833,13 +836,18 @@ class DirectPtychoSeries:
             # Resident counts belong to the caller; only file inputs were opened by this step.
             try:
                 if session is not None:
-                    band.close()
+                    if band is not None:
+                        band.close()
                     session.close()
             finally:
-                if not resident:
+                if not resident and data is not None:
                     data.close()
-        del data, session, objective, reconstructed
-        cp.get_default_memory_pool().free_all_blocks()
+                data = session = objective = reconstructed = band = None
+                pool = getattr(cp, "get_default_memory_pool", None)
+                if pool is not None:
+                    pool().free_all_blocks()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     def _store(self, index, reconstructed):
         """Write frame ``index``'s images into one stack per image, filled in place (stacking a list at the end
@@ -919,9 +927,10 @@ class DirectPtychoSeries:
         with cp.cuda.Device(int(session["device"].split(":")[1])):
             for index, (source, chosen) in enumerate(zip(self.sources, self.fits, strict=True)):
                 resident = not isinstance(source, Path)
-                data = source if resident else io.load(source, device=session["device"], verbose=False)
-                frame = session["kind"](data, **session["settings"])
+                data = frame = reconstructed = None
                 try:
+                    data = source if resident else io.load(source, device=session["device"], verbose=False)
+                    frame = session["kind"](data, **session["settings"])
                     method_name = "phase" if method == "neural" else method
                     reconstructed, sampling, _ = _run(frame, chosen, (method_name,), session["upsample"], strengths)
                     if method == "neural":
@@ -934,11 +943,18 @@ class DirectPtychoSeries:
                             stacks[key] = cp.empty((len(self.frames), *image.shape), dtype=cp.float32)
                         stacks[key][index] = image
                 finally:
-                    frame.close()
-                    if not resident:
-                        data.close()
-                del data, frame, reconstructed
-                cp.get_default_memory_pool().free_all_blocks()
+                    try:
+                        if frame is not None:
+                            frame.close()
+                    finally:
+                        if not resident and data is not None:
+                            data.close()
+                        data = frame = reconstructed = None
+                        pool = getattr(cp, "get_default_memory_pool", None)
+                        if pool is not None:
+                            pool().free_all_blocks()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
             self.images.update(stacks)
             # phase is the direct ptychography stack registration and align read; it stays the array images["phase_of_mean"] is
             self.phase = stacks.get("phase_of_mean", self.phase)
@@ -981,15 +997,21 @@ class DirectPtychoSeries:
 
     def _redraw(self):
         """Refresh every open interactive view with the scan just added."""
-        for view, keys in self._state.views:
+        alive = []
+        for ref, keys in self._state.views:
+            view = ref()
+            if view is None:
+                continue
+            alive.append((ref, keys))
             images, labels, title, limits = self._view(keys)
             view.set_image(images, labels=labels)
             view.title = title
             if view in self._state.blank:
                 # Opened before the first scan: its scale and contrast are known only now.
-                self._state.blank.remove(view)
+                self._state.blank.discard(view)
                 view.pixel_size, view.pixel_unit = float(self.object_sampling_A[1]), "Å"
                 view.vmins, view.vmaxs = [low for low, _ in limits], [high for _, high in limits]
+        self._state.views = alive
 
     def _freeze(self):
         """align and reconstruct replace stacks and shifts that adding a frame extends; no frame is added after."""
@@ -1099,8 +1121,8 @@ class DirectPtychoSeries:
                 view = Show2D([blank] * (1 + len(keys)), labels=["waiting for the first scan"] * (1 + len(keys)),
                               title="0 scans", cmap=cmap, link_contrast=False, columns=min(2, 1 + len(keys)),
                               display_bin=1, verbose=False, **width)
-                self._state.views.append((view, keys))
-                self._state.blank.append(view)
+                self._state.views.append((weakref.ref(view), keys))
+                self._state.blank.add(view)
                 return view
             images, labels, title, limits = self._view(keys)
             view = Show2D(images, labels=labels, title=title, cmap=cmap, sampling=self.object_sampling_A[1], units="Å",
@@ -1108,7 +1130,7 @@ class DirectPtychoSeries:
                           columns=min(2, len(images)), display_bin=1, verbose=False, **width)
             if self._state is not None:
                 # A series still growing redraws this view with every added scan.
-                self._state.views.append((view, keys))
+                self._state.views.append((weakref.ref(view), keys))
             return view
         if not self.frames:
             raise ValueError("This series has no scans yet: show(interactive=True) opens a view the scans fill in.")
@@ -1299,7 +1321,7 @@ def _panel(figure, axis, image, title, limits, sampling_A, width, cmap, *, uncov
     in _UNCOVERED. Plain imshow at full resolution: show_2d builds a float64 RGBA copy of each image
     first, 3.5 s for two of these, longer than a frame."""
     import matplotlib.pyplot as plt
-    from quantem.core.visualization.visualization_utils import add_scalebar_to_ax
+    from quantem.gpu.display._compat import add_scalebar_to_ax
 
     from quantem.gpu.display._layout import scalebar
 
@@ -1323,24 +1345,74 @@ def _combined(canvas):
     return (canvas.total / cp.maximum(canvas.cover, 1)).astype(cp.float32)
 
 
-def _window_canvas(stack, shifts_px, placed, *, start_index=0):
-    """Combine only accepted retained images, in their original global drift coordinates."""
+def _window_canvas(stack, shifts_px, placed, *, start_index=0, previous=None):
+    """Combine only accepted retained images, in their original global drift coordinates.
+
+    When ``previous`` is supplied, cached per-frame ``(whole, piece)`` entries are reused so
+    only newly entered frames run a Fourier shift and only added/evicted frames update the canvas.
+    """
     accepted = np.flatnonzero(placed)
+    rows, cols = stack.shape[1:]
     if not len(accepted):
-        return SimpleNamespace(total=cp.zeros(stack.shape[1:], dtype=cp.float64),
-                               cover=cp.zeros(stack.shape[1:], dtype=cp.float32), origin=(0, 0), last=None)
-    first = int(accepted[0])
-    # Frame zero is unshifted in the original series, without a Fourier round trip.
-    if start_index + first == 0:
-        canvas = _start(stack[first])
+        return SimpleNamespace(total=cp.zeros((rows, cols), dtype=cp.float64),
+                               cover=cp.zeros((rows, cols), dtype=cp.float32), origin=(0, 0), last=None, entries={})
+    prev_entries = getattr(previous, "entries", None) or {}
+    entries = {}
+    for local_i in accepted:
+        local_idx = int(local_i)
+        abs_idx = int(start_index + local_idx)
+        cached = prev_entries.get(abs_idx)
+        if cached is not None and cached[1].shape == (rows, cols):
+            entries[abs_idx] = cached
+        elif abs_idx == 0:
+            # Frame zero is unshifted in the original series, without a Fourier round trip.
+            entries[abs_idx] = ((0, 0), cp.asarray(stack[local_idx], dtype=cp.float64))
+        else:
+            position = _positioned(stack[local_idx], shifts_px[local_idx])
+            entries[abs_idx] = (position.whole, position.piece)
+    min_r = min(-whole[0] for whole, _ in entries.values())
+    min_c = min(-whole[1] for whole, _ in entries.values())
+    max_r = max(-whole[0] for whole, _ in entries.values()) + rows
+    max_c = max(-whole[1] for whole, _ in entries.values()) + cols
+    origin = (-min_r, -min_c)
+    shape = (max_r - min_r, max_c - min_c)
+    evicted = [k for k in prev_entries if k not in entries]
+    added = [k for k in entries if k not in prev_entries]
+    if previous is not None and prev_entries and len(evicted) + len(added) < len(entries):
+        prev_total = previous.total.copy()
+        prev_cover = previous.cover.copy()
+        prev_origin = previous.origin
+        for k in evicted:
+            whole, piece = prev_entries[k]
+            top, left = prev_origin[0] - whole[0], prev_origin[1] - whole[1]
+            prev_total[top:top + rows, left:left + cols] -= piece
+            prev_cover[top:top + rows, left:left + cols] -= 1
+        dr, dc = origin[0] - prev_origin[0], origin[1] - prev_origin[1]
+        if prev_total.shape == shape and dr == 0 and dc == 0:
+            total, cover = prev_total, prev_cover
+        else:
+            total = cp.zeros(shape, dtype=cp.float64)
+            cover = cp.zeros(shape, dtype=cp.float32)
+            pr0, pr1 = max(0, -dr), min(prev_total.shape[0], shape[0] - dr)
+            pc0, pc1 = max(0, -dc), min(prev_total.shape[1], shape[1] - dc)
+            if pr1 > pr0 and pc1 > pc0:
+                total[pr0 + dr:pr1 + dr, pc0 + dc:pc1 + dc] = prev_total[pr0:pr1, pc0:pc1]
+                cover[pr0 + dr:pr1 + dr, pc0 + dc:pc1 + dc] = prev_cover[pr0:pr1, pc0:pc1]
+        for k in added:
+            whole, piece = entries[k]
+            top, left = origin[0] - whole[0], origin[1] - whole[1]
+            total[top:top + rows, left:left + cols] += piece
+            cover[top:top + rows, left:left + cols] += 1
+        if evicted:
+            total = cp.where(cover > 0, total, 0.0)
     else:
-        position = _positioned(stack[first], shifts_px[first])
-        canvas = _start(position.piece)
-        canvas.origin = position.whole
-    for index in accepted[1:]:
-        _add(canvas, stack[int(index)], shifts_px[int(index)])
-    canvas.last = None  # The registration anchor is retained separately.
-    return canvas
+        total = cp.zeros(shape, dtype=cp.float64)
+        cover = cp.zeros(shape, dtype=cp.float32)
+        for whole, piece in entries.values():
+            top, left = origin[0] - whole[0], origin[1] - whole[1]
+            total[top:top + rows, left:left + cols] += piece
+            cover[top:top + rows, left:left + cols] += 1
+    return SimpleNamespace(total=total, cover=cover, origin=origin, last=None, entries=entries)
 
 
 def _recorded(path, identity):

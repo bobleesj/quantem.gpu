@@ -128,7 +128,7 @@ def show_focus(
         )
 
     import matplotlib.pyplot as plt
-    from quantem.core.visualization import show_2d
+    from quantem.gpu.display._compat import show_2d
 
     frames = [image for row in images for image in row]
     captions = [label.replace(" · ", "\n", 1) for row in labels for label in row]

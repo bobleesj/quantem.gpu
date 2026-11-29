@@ -49,3 +49,43 @@ def test_gradients_on_a_gpu_are_integrated_there_to_the_same_image():
     device = integrate(cp.asarray(grad_row), cp.asarray(grad_col))
     assert isinstance(device, cp.ndarray) and device.dtype == cp.float32
     np.testing.assert_allclose(cp.asnumpy(device), host, atol=2e-6 * float(np.abs(host).max()))
+
+
+def test_center_of_mass_masks_empty_frames_without_origin_spike():
+    from quantem.gpu.dpc import center_of_mass
+
+    data = np.zeros((4, 4, 16, 16), dtype=np.uint16)
+    data[:, :, 8, 9] = 100
+    data[0, 1, :, :] = 0
+    data[2, 3, :, :] = 0
+    com_row, com_col = center_of_mass(data)
+    assert com_row.dtype == np.float32 and com_col.dtype == np.float32
+    np.testing.assert_allclose(com_row, 0.0, atol=1e-6)
+    np.testing.assert_allclose(com_col, 0.0, atol=1e-6)
+
+    # All-empty dataset returns zeros without NaN.
+    empty_r, empty_c = center_of_mass(np.zeros((3, 3, 8, 8), dtype=np.uint16))
+    np.testing.assert_array_equal(empty_r, 0.0)
+    np.testing.assert_array_equal(empty_c, 0.0)
+
+
+def test_integrate_zeroes_even_nyquist_and_supports_neumann_boundary():
+    import pytest
+
+    row, col = np.mgrid[:32, :32]
+    checker_row = ((-1.0) ** row).astype(np.float32)
+    checker_col = ((-1.0) ** col).astype(np.float32)
+    np.testing.assert_allclose(integrate(checker_row, np.zeros_like(checker_row)), 0.0, atol=1e-7)
+    np.testing.assert_allclose(integrate(np.zeros_like(checker_col), checker_col), 0.0, atol=1e-7)
+
+    # Neumann mirror padding recovers a smooth non-periodic potential without wrap-around.
+    expected = (0.2 * row - 0.15 * col).astype(np.float32)
+    expected -= expected.mean()
+    grad_row = np.full((32, 32), 0.2, dtype=np.float32)
+    grad_col = np.full((32, 32), -0.15, dtype=np.float32)
+    recovered = integrate(grad_row, grad_col, boundary="neumann")
+    assert recovered.shape == (32, 32) and recovered.dtype == np.float32
+    corr = float(np.corrcoef(recovered.ravel(), expected.ravel())[0, 1])
+    assert corr > 0.999
+    with pytest.raises(ValueError, match="boundary"):
+        integrate(grad_row, grad_col, boundary="invalid")

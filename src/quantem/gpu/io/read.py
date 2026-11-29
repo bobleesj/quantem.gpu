@@ -5,6 +5,7 @@ pixels are kept: whole scan rows of exact integer counts decode straight into th
 result, and every other region in scan blocks of at most 256 MiB.
 """
 
+from contextlib import nullcontext
 import math
 from functools import partial
 
@@ -104,38 +105,219 @@ def read(data, *, scan_region=None, detector_region=None, output="torch"):
     block_columns = min(column1 - column0, max(1, decode_bytes // frame_bytes))
     block_rows = max(1, decode_bytes // (frame_bytes * block_columns))
     tensor = None
-    for block_row0 in range(row0, row1, block_rows):
-        block_row1 = min(row1, block_row0 + block_rows)
-        for block_column0 in range(column0, column1, block_columns):
-            block_column1 = min(column1, block_column0 + block_columns)
-            block = _decode_rows(
-                payload, shape, device, block_row0, block_row1,
-                block_column0, block_column1, detector_region=selected_region,
-                reinterpret_dtype=np.int64 if metal_double else None,
-            )
-            if selected_region is None:
-                block = block[
-                    :, detector_row0:detector_row1, detector_column0:detector_column1
-                ]
-            if tensor is None:
-                tensor = torch.empty(
-                    output_shape, dtype=block.dtype, device=block.device
-                )
-            tensor[
-                block_row0 - row0 : block_row1 - row0,
-                block_column0 - column0 : block_column1 - column0,
-            ] = block.reshape(
-                block_row1 - block_row0,
-                block_column1 - block_column0,
-                *output_shape[2:],
-            )
-            # Free this block before the next decode, so one block of scratch is live.
-            del block
+    reinterpret = np.int64 if metal_double else None
+    if isinstance(payload, StreamedCounts) and device.type == "cuda":
+        tensor = _read_cuda_streamed(
+            payload,
+            shape,
+            device,
+            output_shape,
+            row0,
+            row1,
+            column0,
+            column1,
+            detector_row0,
+            detector_row1,
+            detector_column0,
+            detector_column1,
+            selected_region=selected_region,
+            frame_bytes=frame_bytes,
+            decode_bytes=decode_bytes,
+            data_dtype=data.dtype,
+            output=output,
+        )
+        if output == "native" and not isinstance(tensor, torch.Tensor):
+            return tensor
+    else:
+        decode = _row_decoder(payload, device, detector_region=selected_region)
+        for block_row0 in range(row0, row1, block_rows):
+            block_row1 = min(row1, block_row0 + block_rows)
+            for block_column0 in range(column0, column1, block_columns):
+                block_column1 = min(column1, block_column0 + block_columns)
+                if decode is None:
+                    block = _decode_rows(
+                        payload, shape, device, block_row0, block_row1,
+                        block_column0, block_column1, detector_region=selected_region,
+                        reinterpret_dtype=reinterpret,
+                    )
+                    if selected_region is None:
+                        block = block[
+                            :, detector_row0:detector_row1, detector_column0:detector_column1
+                        ]
+                    if tensor is None:
+                        tensor = torch.empty(
+                            output_shape, dtype=block.dtype, device=block.device
+                        )
+                    tensor[
+                        block_row0 - row0 : block_row1 - row0,
+                        block_column0 - column0 : block_column1 - column0,
+                    ] = block.reshape(
+                        block_row1 - block_row0,
+                        block_column1 - block_column0,
+                        *output_shape[2:],
+                    )
+                    del block
+                elif block_column0 == 0 and block_column1 == shape[1]:
+                    block = torch_value(
+                        decode(block_row0 * shape[1], block_row1 * shape[1]),
+                        reinterpret_dtype=reinterpret,
+                    )
+                    if selected_region is None:
+                        block = block[
+                            :, detector_row0:detector_row1, detector_column0:detector_column1
+                        ]
+                    if (
+                        tensor is None
+                        and block_row0 == row0
+                        and block_row1 == row1
+                        and block_column0 == column0
+                        and block_column1 == column1
+                        and block.is_contiguous()
+                    ):
+                        tensor = block.reshape(output_shape)
+                    else:
+                        if tensor is None:
+                            tensor = torch.empty(
+                                output_shape, dtype=block.dtype, device=block.device
+                            )
+                        tensor[
+                            block_row0 - row0 : block_row1 - row0,
+                            block_column0 - column0 : block_column1 - column0,
+                        ] = block.reshape(
+                            block_row1 - block_row0,
+                            block_column1 - block_column0,
+                            *output_shape[2:],
+                        )
+                    del block
+                else:
+                    for row in range(block_row0, block_row1):
+                        part = torch_value(
+                            decode(
+                                row * shape[1] + block_column0,
+                                row * shape[1] + block_column1,
+                            ),
+                            reinterpret_dtype=reinterpret,
+                        )
+                        if selected_region is None:
+                            part = part[
+                                :, detector_row0:detector_row1, detector_column0:detector_column1
+                            ]
+                        if tensor is None:
+                            tensor = torch.empty(
+                                output_shape, dtype=part.dtype, device=part.device
+                            )
+                        tensor[
+                            row - row0,
+                            block_column0 - column0 : block_column1 - column0,
+                        ] = part
+                        del part
     tensor = _as_dtype(tensor, data.dtype)
     if output == "native":
         return _native_result(tensor, data.dtype)
     return tensor
 
+
+
+def _read_cuda_streamed(
+    payload,
+    shape,
+    device,
+    output_shape,
+    row0,
+    row1,
+    column0,
+    column1,
+    detector_row0,
+    detector_row1,
+    detector_column0,
+    detector_column1,
+    *,
+    selected_region,
+    frame_bytes,
+    decode_bytes,
+    data_dtype,
+    output,
+):
+    """Decode a CUDA StreamedCounts region with one shared error check and zero per-row DLPack/cat copies."""
+    from quantem.gpu.device.cuda_runtime import cp
+
+    device_id = 0 if device.index is None else device.index
+    torch_stream = torch.cuda.current_stream(device)
+    if torch_stream.cuda_stream:
+        from_external = getattr(cp.cuda.Stream, "from_external", None)
+        stream_ctx = (
+            from_external(torch_stream)
+            if from_external is not None
+            else cp.cuda.ExternalStream(torch_stream.cuda_stream)
+        )
+    else:
+        stream_ctx = nullcontext()
+
+    with cp.cuda.Device(device_id), stream_ctx:
+        errors = cp.zeros(1, cp.uint32)
+        decode = payload.decode_scan_range_device
+        kwargs = {"errors": errors}
+        if selected_region is not None:
+            kwargs["detector_region"] = selected_region
+        decode = partial(decode, **kwargs)
+
+        requested = math.prod(output_shape) * np.dtype(data_dtype).itemsize
+        reserve = min(_BLOCK_BYTES, 8 * requested + 16 * 1024**2)
+        strip_budget = min(decode_bytes, max(16 * 1024**2, reserve * 3 // 4))
+        full_row_bytes = shape[1] * frame_bytes
+        can_strip = (
+            row1 - row0 > 1
+            and (column0 != 0 or column1 != shape[1])
+            and shape[1] <= 2 * payload.interval
+            and full_row_bytes <= strip_budget
+            and payload._parked is None
+            and row0 * shape[1] >= payload.released_scans
+            and row1 * shape[1] <= payload.ready_scans
+        )
+
+        out_cp = cp.empty(output_shape, payload.dtype)
+        det_rows = slice(detector_row0, detector_row1)
+        det_cols = slice(detector_column0, detector_column1)
+        if can_strip:
+            strip_rows = max(1, min(row1 - row0, strip_budget // full_row_bytes))
+            for r0 in range(row0, row1, strip_rows):
+                r1 = min(row1, r0 + strip_rows)
+                block = decode(r0 * shape[1], r1 * shape[1]).reshape(
+                    r1 - r0, shape[1], *(output_shape[2:] if selected_region else shape[2:])
+                )
+                if selected_region is None:
+                    out_cp[r0 - row0 : r1 - row0] = block[:, column0:column1, det_rows, det_cols]
+                else:
+                    out_cp[r0 - row0 : r1 - row0] = block[:, column0:column1]
+                del block
+        elif column0 == 0 and column1 == shape[1]:
+            block_rows = max(1, decode_bytes // max(1, full_row_bytes))
+            for r0 in range(row0, row1, block_rows):
+                r1 = min(row1, r0 + block_rows)
+                block = decode(r0 * shape[1], r1 * shape[1]).reshape(
+                    r1 - r0, shape[1], *(output_shape[2:] if selected_region else shape[2:])
+                )
+                if selected_region is None:
+                    out_cp[r0 - row0 : r1 - row0] = block[:, :, det_rows, det_cols]
+                else:
+                    out_cp[r0 - row0 : r1 - row0] = block
+                del block
+        else:
+            block_columns = min(column1 - column0, max(1, decode_bytes // frame_bytes))
+            for row in range(row0, row1):
+                for c0 in range(column0, column1, block_columns):
+                    c1 = min(column1, c0 + block_columns)
+                    part = decode(row * shape[1] + c0, row * shape[1] + c1)
+                    if selected_region is None:
+                        part = part[:, det_rows, det_cols]
+                    out_cp[row - row0, c0 - column0 : c1 - column0] = part
+                    del part
+
+        if int(errors.get()[0]):
+            raise ValueError("An encoded count stream failed reconstruction.")
+        if output == "native" and payload.dtype == np.dtype(data_dtype):
+            return out_cp
+        return torch_value(out_cp)
 
 def _as_dtype(tensor, dtype):
     """Cast counts held in a narrower unsigned type to the dtype the dataset reports; values are unchanged.
@@ -198,9 +380,31 @@ def resident_device(payload):
     return device
 
 
+def _row_decoder(payload, device, *, detector_region=None, errors=None):
+    """Return the range-decoding callable for a resident payload, or None for plain arrays."""
+    decoded_to_tensor = (
+        (cuda_precision.PrecisionSource,) if device.type == "cuda"
+        else (metal_precision.PrecisionSource, MPSStreamedCounts)
+    )
+    if isinstance(payload, (StreamedCounts, BitANSResident)):
+        decode = payload.decode_scan_range_device
+        kwargs = {}
+        if detector_region is not None:
+            kwargs["detector_region"] = detector_region
+        if errors is not None and isinstance(payload, StreamedCounts):
+            kwargs["errors"] = errors
+        return partial(decode, **kwargs) if kwargs else decode
+    if isinstance(payload, decoded_to_tensor):
+        decode = payload.decode_scan_range_torch
+        if detector_region is not None:
+            decode = partial(decode, detector_region=detector_region)
+        return decode
+    return None
+
+
 def _decode_rows(
     payload, shape, device, row0, row1, column0, column1, *, detector_region=None,
-    reinterpret_dtype=None,
+    reinterpret_dtype=None, errors=None,
 ):
     """Decode scan rows [row0, row1) and columns [column0, column1).
 
@@ -210,19 +414,17 @@ def _decode_rows(
     range straight into a tensor, and plain device arrays are sliced. Returns a
     ``(positions, detector_row, detector_col)`` tensor in row-major scan order.
     """
-    decoded_to_tensor = (
-        (cuda_precision.PrecisionSource,) if device.type == "cuda"
-        else (metal_precision.PrecisionSource, MPSStreamedCounts)
-    )
-    if isinstance(payload, (StreamedCounts, BitANSResident)):
-        decode = payload.decode_scan_range_device
-        if detector_region is not None:
-            decode = partial(decode, detector_region=detector_region)
-    elif isinstance(payload, decoded_to_tensor):
-        decode = payload.decode_scan_range_torch
-        if detector_region is not None:
-            decode = partial(decode, detector_region=detector_region)
-    else:
+    owns_errors = False
+    if errors is None and isinstance(payload, StreamedCounts) and device.type == "cuda" and (
+        column0 != 0 or column1 != shape[1]
+    ):
+        from quantem.gpu.device.cuda_runtime import cp
+
+        with cp.cuda.Device(0 if device.index is None else device.index):
+            errors = cp.zeros(1, cp.uint32)
+        owns_errors = True
+    decode = _row_decoder(payload, device, detector_region=detector_region, errors=errors)
+    if decode is None:
         # A plain device array, such as a dense CuPy acquisition.
         try:
             return torch_value(payload[row0:row1, column0:column1]).reshape(
@@ -235,12 +437,28 @@ def _decode_rows(
     # Range decoders take flat row-major scan indices, so a block narrower than
     # the scan decodes one range per scan row.
     if column0 == 0 and column1 == shape[1]:
-        return torch_value(decode(row0 * shape[1], row1 * shape[1]), reinterpret_dtype=reinterpret_dtype)
-    parts = [
-        torch_value(decode(row * shape[1] + column0, row * shape[1] + column1), reinterpret_dtype=reinterpret_dtype)
-        for row in range(row0, row1)
-    ]
-    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        result = torch_value(decode(row0 * shape[1], row1 * shape[1]), reinterpret_dtype=reinterpret_dtype)
+    elif row1 - row0 == 1:
+        result = torch_value(
+            decode(row0 * shape[1] + column0, row0 * shape[1] + column1),
+            reinterpret_dtype=reinterpret_dtype,
+        )
+    else:
+        rows_count = row1 - row0
+        cols_count = column1 - column0
+        result = None
+        for offset, row in enumerate(range(row0, row1)):
+            part = torch_value(
+                decode(row * shape[1] + column0, row * shape[1] + column1),
+                reinterpret_dtype=reinterpret_dtype,
+            )
+            if result is None:
+                result = torch.empty((rows_count * cols_count, *part.shape[1:]), dtype=part.dtype, device=part.device)
+            result[offset * cols_count : (offset + 1) * cols_count] = part
+            del part
+    if owns_errors and int(errors.get()[0]):
+        raise ValueError("An encoded count stream failed reconstruction.")
+    return result
 
 
 def torch_value(value, *, reinterpret_dtype=None):

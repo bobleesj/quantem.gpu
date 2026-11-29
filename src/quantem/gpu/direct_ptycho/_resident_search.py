@@ -141,41 +141,6 @@ def _kernel(backend, name, names, n_outputs, body, constants):
     return cp.RawKernel(source, name, options=("--std=c++17", "--fmad=false"))
 
 
-# MT19937 and the 53-bit uniform construction used by the existing sampler.
-# Startup and TPE use separate streams, both initialized with the fit seed.
-RANDOM_HEADER = r"""
-FN unsigned int next_mt(LOCAL unsigned int *state, LOCAL int &position) {
-    if(position==624){
-        for(int i=0;i<624;i++){
-            unsigned int y=(state[i]&0x80000000u)|(state[(i+1)%624]&0x7fffffffu);
-            state[i]=state[(i+397)%624]^(y>>1)^((y&1u)?0x9908b0dfu:0u);
-        }
-        position=0;
-    }
-    unsigned int y=state[position++];y^=y>>11;y^=(y<<7)&0x9d2c5680u;y^=(y<<15)&0xefc60000u;y^=y>>18;return y;
-}
-"""
-
-RANDOM_BODY = r"""
-if(index>0)return;
-unsigned int state[624];state[0]=SEED;
-for(int i=1;i<624;i++)state[i]=1812433253u*(state[i-1]^(state[i-1]>>30))+i;
-int position=624;
-for(int i=0;i<TOTAL;i++){
-    unsigned int a=next_mt(state,position)>>5,b=next_mt(state,position)>>6;
-    out0[4*i]=float(a>>16);out0[4*i+1]=float(a&65535);
-    out0[4*i+2]=float(b>>16);out0[4*i+3]=float(b&65535);
-}
-"""
-
-UNIFORM_BODY = r"""
-if(index>=TOTAL)return;
-int i=int(index);
-Real a=Real(words[4*i])*Real(65536)+Real(words[4*i+1]);
-Real b=Real(words[4*i+2])*Real(65536)+Real(words[4*i+3]);
-store_real(out0,i,(a*Real(67108864.0f)+b)/Real(9007199254740992.0f));
-"""
-
 DENSITY_BODY = r"""
 if(index>=DONE+1)return;
 int i=int(index), good_count=min(25,(DONE+9)/10), rank=0, group_order=0;
@@ -248,28 +213,11 @@ out0[b*7+6]=scalar(load_real(points,b*6+4)/Real(1000));
 
 
 def _random(device, seed, trials, width):
-    constants = (
-        RANDOM_HEADER
-        + f"\n#define SEED {seed & 0xFFFFFFFF}u\n#define TOTAL {trials * width}\n"
-    )
-    # MT state transitions are serial. The expensive extended-precision
-    # conversion is independent for every number, so give it a GPU thread.
-    # Four exactly represented 16-bit words retain the original 53-bit stream.
-    words = device.run(
-        "direct_joint_random_words",
-        {},
-        [(trials * width, 4)],
-        RANDOM_BODY,
-        constants=constants,
-    )[0]
-    return device.run(
-        "direct_joint_uniform",
-        {"words": words},
-        [(trials, width, 3)],
-        UNIFORM_BODY,
-        count=trials * width,
-        constants=f"\n#define TOTAL {trials * width}\n",
-    )[0]
+    # Generate the exact 53-bit MT19937 stream once on host and upload as one
+    # triple-float Real buffer (bit-for-bit identical to the former serial GPU
+    # MT19937 kernel, with no seed-keyed kernel recompilation).
+    values = np.random.RandomState(int(seed) & 0xFFFFFFFF).random_sample((trials, width))
+    return device.pack(values)
 
 
 def _decode(device, points, bounds):
@@ -475,8 +423,11 @@ def _search(device, evaluate, bounds, trials, seed, *, fixed=False, thin=False):
         values = evaluate(_trial(device, real_points))
         history = xp.concatenate((history, points), axis=0)
         scores = xp.concatenate((scores, values), axis=0)
-        device.sync(history, scores)
-    return _decode(device, history, bounds), scores
+        if device.backend == "mps":
+            device.sync(history, scores)
+    decoded = _decode(device, history, bounds)
+    device.sync(decoded, scores)
+    return decoded, scores
 
 
 

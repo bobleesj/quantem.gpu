@@ -97,4 +97,5 @@ def test_rectangular_anisotropic_series_finds_the_drift():
 def test_running_matches_myptycho(images):
     """running correlates by quantem.gpu.parallax's cross_correlation_shift_batch_cp, as the baseline did at quantem.gpu
     a26c62fa: a failure here after a change there is that change, not drift's."""
-    np.testing.assert_array_equal(running(images, sampling_A=SAMPLING_A).displacement_A, RUNNING_DISPLACEMENT)
+    # separable 1D phase ramps and newer cuFFT/torch builds move the last float64 bits (~5e-14 Å)
+    np.testing.assert_allclose(running(images, sampling_A=SAMPLING_A).displacement_A, RUNNING_DISPLACEMENT, rtol=0, atol=1e-12)

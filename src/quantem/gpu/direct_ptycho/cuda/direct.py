@@ -6,6 +6,7 @@ Regularization acts on the solution, never on a rendered image.
 """
 
 import weakref
+import math
 from dataclasses import dataclass, replace
 
 import cupy as cp
@@ -390,6 +391,7 @@ class PreparedDirect:
     scale: object
     signal_power: object
     incident_scale: float
+    _inputs_finite: bool = False
 
     @classmethod
     def prepare(
@@ -511,7 +513,12 @@ class PreparedDirect:
                 continue
             prior = cp.concatenate((group.prior, group.prior), axis=1) if complex_object else group.prior
             groups.append(_Group(group.rows, group.cols, gram, rhs, prior))
-        return cls(layout.shape, factor, groups, complex_object, layout.scale, power, layout.dose)
+        inputs_finite = bool(
+            math.isfinite(layout.scale_value) and layout.scale_value > 0.0 and cp.isfinite(power)
+        )
+        return cls(
+            layout.shape, factor, groups, complex_object, layout.scale, power, layout.dose, inputs_finite
+        )
 
     def phase_error(self, phase) -> float:
         """Score a phase against these cached measurements, excluding DC.
@@ -542,29 +549,27 @@ class PreparedDirect:
         compute_loss: bool,
     ):
         """Evaluate arbitrary strengths, returning fresh wave and diagnostics."""
-        spectra = [cp.zeros(self.shape, cp.complex64), cp.zeros(self.shape, cp.complex64)]
-        residual = self.signal_power.copy()
+        spectra = [
+            cp.zeros(self.shape, cp.complex64) if self.complex_object else None,
+            cp.zeros(self.shape, cp.complex64),
+        ]
+        residual = self.signal_power.copy() if compute_loss else None
         for group in self.groups:
             count = group.rows.shape[1]
+            nfrequency, dim = group.rhs.shape
             if self.complex_object:
-                matrix = group.gram.copy()
                 penalty = group.prior.astype(cp.float64) * self.scale
                 penalty[:, :count] *= amplitude_damp
                 penalty[:, count:] *= phase_damp
-                diagonal = cp.arange(matrix.shape[-1])
-                matrix[:, diagonal, diagonal] += penalty
-                coefficients = cp.linalg.solve(matrix, group.rhs[..., None])[
-                    ..., 0
-                ].astype(cp.complex64)
             else:
-                # (G + phase_damp scale P) x = b, float64 Cholesky per frequency, as DragWindow solves
-                nfrequency, dim = group.rhs.shape
-                coefficients = cp.empty((nfrequency, dim), cp.complex64)
-                _cholesky(dim)(
-                    (-(-nfrequency // 64),), (64,),
-                    (group.gram, cp.ascontiguousarray(group.rhs),
-                     cp.ascontiguousarray(group.prior * self.scale * phase_damp), np.int32(nfrequency), coefficients),
-                )
+                penalty = group.prior.astype(cp.float64) * (self.scale * phase_damp)
+            # (G + diag(penalty)) x = b, float64 Cholesky per frequency, as DragWindow solves
+            coefficients = cp.empty((nfrequency, dim), cp.complex64)
+            _cholesky(dim)(
+                (-(-nfrequency // 64),), (64,),
+                (cp.ascontiguousarray(group.gram), cp.ascontiguousarray(group.rhs),
+                 cp.ascontiguousarray(penalty), np.int32(nfrequency), coefficients),
+            )
             if compute_loss:
                 precise = coefficients.astype(cp.complex128)
                 prediction = (group.gram @ precise[..., None])[..., 0]
@@ -573,7 +578,13 @@ class PreparedDirect:
                     - 2 * (precise.conj() * group.rhs).real
                 )
             _scatter(spectra, group.rows, group.cols, coefficients, self.complex_object, self.factor)
-        wave, diagnostics = _wave(spectra, self.incident_scale)
+        safe_unit_phase = (
+            not self.complex_object
+            and getattr(self, "_inputs_finite", False)
+            and math.isfinite(phase_damp)
+            and phase_damp >= 1e-12
+        )
+        wave, diagnostics = _wave(spectra, self.incident_scale, check_finite=not safe_unit_phase)
         if compute_loss:
             if float(self.signal_power) > 0:
                 diagnostics["training_relative_sse"] = float(
@@ -652,7 +663,10 @@ class DragWindow:
         """The wave at control ``value`` (inside the window), as PreparedDirect.solve without the loss."""
         values = self.series.evaluate(value)
         template = self.template
-        spectra = [cp.zeros(template.shape, cp.complex64), cp.zeros(template.shape, cp.complex64)]
+        spectra = [
+            cp.zeros(template.shape, cp.complex64) if complex_object else None,
+            cp.zeros(template.shape, cp.complex64),
+        ]
         at = 0
         for group in template.groups:
             size, dim = group.rhs.shape
@@ -676,12 +690,18 @@ class DragWindow:
                  np.int32(size), coefficients),
             )
             _scatter(spectra, group.rows, group.cols, coefficients, complex_object, self.factor)
-        return _wave(spectra, template.incident_scale)
+        safe_unit_phase = (
+            not complex_object
+            and getattr(template, "_inputs_finite", False)
+            and math.isfinite(phase_damp)
+            and phase_damp >= 1e-12
+        )
+        return _wave(spectra, template.incident_scale, check_finite=not safe_unit_phase)
 
 def _scatter(spectra, rows, cols, coefficients, complex_object, factor):
     """Place one group's alias coefficients (log-amplitude first, then phase) and their Hermitian mirrors."""
     count = rows.shape[1]
-    shape = spectra[0].shape
+    shape = spectra[1].shape
     channels = [(spectra[1], coefficients[:, -count:])]
     if complex_object:
         channels.append((spectra[0], coefficients[:, :count]))
@@ -691,11 +711,15 @@ def _scatter(spectra, rows, cols, coefficients, complex_object, factor):
         spectrum[(-rows) % shape[0], (-cols) % shape[1]] = values.conj()
 
 
-def _wave(spectra, incident_scale):
+def _wave(spectra, incident_scale, *, check_finite: bool = True):
     """exp(eta + i phi) from the log-amplitude and phase spectra, and the model's description."""
-    amplitude, phase = [cp.fft.ifft2(spectrum).real.astype(cp.float32) for spectrum in spectra]
-    wave = cp.exp(amplitude + 1j * phase).astype(cp.complex64)
-    if not bool(cp.isfinite(wave).all()):
+    phase = cp.fft.ifft2(spectra[1]).real.astype(cp.float32)
+    if spectra[0] is None:
+        wave = cp.exp(cp.complex64(1j) * phase)
+    else:
+        amplitude = cp.fft.ifft2(spectra[0]).real.astype(cp.float32)
+        wave = cp.exp(amplitude + cp.complex64(1j) * phase)
+    if check_finite and not bool(cp.isfinite(wave).all()):
         raise ValueError('Direct inversion diverged; increase phase_damp or amplitude_damp, or use method="phase".')
     diagnostics = {
         "model": "T = exp(eta + i phi), linearized about unity",

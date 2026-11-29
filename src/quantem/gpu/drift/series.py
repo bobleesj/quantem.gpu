@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from quantem.gpu.drift.registration import bands, peaks, prepared, register_spectra, spots
+from quantem.gpu.drift.registration import _fftfreq_double, _register_spectra_tensors, _registration_plan, _unpack_registration, bands, peaks, prepared, register_spectra, spots
 
 
 @dataclass
@@ -161,23 +161,44 @@ def drift(images, frames=None, *, sampling_A=None, neighbours=3, band_A=(50.0, 0
     images, frames, sampling_A = phases(images, frames, sampling_A)
     images = images.float()
     count = len(images)
-    power = sum(torch.fft.fft2(prepared(images[index])).abs().square() for index in range(count)) / count
+    # Compute per-frame spectra once while accumulating mean power; keep all spectra when the
+    # series fits comfortably in device memory (<= 512 MiB), else retain the first window.
+    spectrum_bytes = images.shape[-2] * images.shape[-1] * 8
+    keep_all = count * spectrum_bytes <= (512 << 20)
+    spectra = {}
+    power = None
+    for index in range(count):
+        spectrum = torch.fft.fft2(prepared(images[index]))
+        mag2 = spectrum.abs().square()
+        power = mag2 if power is None else power + mag2
+        if keep_all or index <= neighbours:
+            spectra[index] = spectrum
+    power = power / count
     layers = spots(power, sampling_A)
     masks = bands(power, sampling_A, layers, band_A, notch=peaks(power, sampling_A, band_A))
-    spectra = {}  # each frame's spectrum while a pair still needs it: a long series at 3x does not fit at once
-    measured = []
+    plan = _registration_plan(images.shape[-2:], masks, sampling_A, reach_A, 3.0, images.device, images.dtype)
+    pair_indices = []
+    pair_scalars = []
     for i in range(count):
-        for index in [index for index in spectra if index < i]:
-            del spectra[index]
-        for index in range(i, min(count, i + neighbours + 1)):
-            if index not in spectra:
-                spectra[index] = torch.fft.fft2(prepared(images[index]))
+        if not keep_all:
+            for index in [index for index in spectra if index < i]:
+                del spectra[index]
+            for index in range(i, min(count, i + neighbours + 1)):
+                if index not in spectra:
+                    spectra[index] = torch.fft.fft2(prepared(images[index]))
         for j in range(i + 1, min(count, i + neighbours + 1)):
-            found = register_spectra(spectra[i], spectra[j], masks, sampling_A, reach_A)
-            measured.append({"i": i, "j": j, "frames": (frames[i], frames[j]), "shift_A": tuple(value * step for value, step in zip(found.shift_px, sampling_A)),
-                          "parts": found.parts, "best": found.best, "margin": found.margin, "kept": True,
-                          "confidence": min(found.margin, found.parts["coarse"] - found.best["coarse_second"]),
-                          "runner_up_A": tuple(value * step for value, step in zip(found.runner_up_px, sampling_A))})
+            _, scalars = _register_spectra_tensors(spectra[i], spectra[j], masks, sampling_A, reach_A, _plan=plan)
+            pair_indices.append((i, j))
+            pair_scalars.append(scalars)
+    # Single D2H transfer for all pairs in the series instead of per-pair blocking syncs.
+    host_scalars = torch.stack(pair_scalars).cpu().tolist() if pair_scalars else []
+    measured = []
+    for (i, j), scalars in zip(pair_indices, host_scalars):
+        found = _unpack_registration(plan, scalars)
+        measured.append({"i": i, "j": j, "frames": (frames[i], frames[j]), "shift_A": tuple(value * step for value, step in zip(found.shift_px, sampling_A)),
+                      "parts": found.parts, "best": found.best, "margin": found.margin, "kept": True,
+                      "confidence": min(found.margin, found.parts["coarse"] - found.best["coarse_second"]),
+                      "runner_up_A": tuple(value * step for value, step in zip(found.runner_up_px, sampling_A))})
     consistent(measured, count, outlier_A)
     displacement, sigma, residual = solve(measured, count)
     kept = {(pair["i"], pair["j"]): np.array(pair["shift_A"]) for pair in measured if pair["kept"]}
@@ -250,10 +271,11 @@ def moved(image, shift_px):
     """image (rows, cols) moved by shift_px (row, col) by the Fourier shift theorem, image(r - shift),
     in float64 so a 40-frame correction adds no rounding of its own, returned float32."""
     rows, cols = image.shape
-    q_row = torch.fft.fftfreq(rows, device=image.device, dtype=torch.float64)[:, None]
-    q_col = torch.fft.fftfreq(cols, device=image.device, dtype=torch.float64)[None, :]
-    ramp = torch.exp(-2j * torch.pi * (q_row * float(shift_px[0]) + q_col * float(shift_px[1])))
-    return torch.fft.ifft2(torch.fft.fft2(image.double()) * ramp).real.float()
+    q_row = _fftfreq_double(rows, image.device)
+    q_col = _fftfreq_double(cols, image.device)
+    exp_r = torch.exp(-2j * torch.pi * q_row * float(shift_px[0]))
+    exp_c = torch.exp(-2j * torch.pi * q_col * float(shift_px[1]))
+    return torch.fft.ifft2(torch.fft.fft2(image.double()) * (exp_r[:, None] * exp_c[None, :])).real.float()
 
 
 def log_power(image, sampling_A, q_max_A=1.5):
@@ -333,21 +355,28 @@ def running_shifts(images, passes=2):
     """running on CuPy images: each image's shift s against the first, pixels, I_f(r) = I_0(r + s). CuPy, as
     cross_correlation_shift_batch_cp takes it."""
     import cupy
+    from cupyx.scipy.signal.windows import tukey
 
     from quantem.gpu.parallax.cuda.correlation import cross_correlation_shift_batch_cp
 
-    padded = [footprint(image) for image in images]
+    rows, cols = images[0].shape
+    taper = tukey(rows, 0.5)[:, None] * tukey(cols, 0.5)[None, :]
+    padded = [footprint(image, _taper=taper) for image in images]
+    padded_fft = [cupy.fft.fft2(image) for image in padded]
+    q_row = cupy.fft.fftfreq(2 * rows)
+    q_col = cupy.fft.fftfreq(2 * cols)
     reference, shifts = padded[0], []
     for index, image in enumerate(padded):
         shift = cross_correlation_shift_batch_cp(reference, image[None], upsample_factor=100)[0].get()
         if index:
-            reference = reference + shifted(image, shift)
+            reference = reference + _shifted_fft(padded_fft[index], shift, q_row, q_col)
         shifts.append(shift)
-    window = footprint(cupy.ones(images[0].shape), centred=False)
+    window = footprint(cupy.ones((rows, cols)), centred=False, _taper=taper)
+    window_fft = cupy.fft.fft2(window)
     estimate = cupy.asnumpy(cupy.asarray(shifts))
     for _ in range(passes):
-        placed = [shifted(image, shift) for image, shift in zip(padded, estimate)]
-        tapers = [shifted(window, shift) for shift in estimate]
+        placed = [_shifted_fft(fft, shift, q_row, q_col) for fft, shift in zip(padded_fft, estimate)]
+        tapers = [_shifted_fft(window_fft, shift, q_row, q_col) for shift in estimate]
         total, cover = sum(placed), sum(tapers)
         for index in range(len(padded)):
             others = (total - placed[index]) / cupy.maximum(cover - tapers[index], 0.5)
@@ -356,16 +385,26 @@ def running_shifts(images, passes=2):
     return estimate.tolist()
 
 
-def footprint(image, centred=True):
+def footprint(image, centred=True, *, _taper=None):
     """The image less its mean under a Tukey window over half its width, zero-padded to twice its
     size, so a correlation of two is the linear one for any drift under half the field."""
     import cupy
     from cupyx.scipy.signal.windows import tukey
 
     rows, cols = image.shape
+    taper = (tukey(rows, 0.5)[:, None] * tukey(cols, 0.5)[None, :]) if _taper is None else _taper
     padded = cupy.zeros((2 * rows, 2 * cols))
-    padded[:rows, :cols] = (image - image.mean() * centred) * (tukey(rows, 0.5)[:, None] * tukey(cols, 0.5)[None, :])
+    padded[:rows, :cols] = (image - image.mean() * centred) * taper
     return padded
+
+
+def _shifted_fft(image_fft, shift, q_row, q_col):
+    """Apply a 2D Fourier shift via separable 1D phase ramps to a precomputed spectrum."""
+    import cupy
+
+    exp_r = cupy.exp(-2j * cupy.pi * q_row * shift[0])
+    exp_c = cupy.exp(-2j * cupy.pi * q_col * shift[1])
+    return cupy.fft.ifft2(image_fft * (exp_r[:, None] * exp_c[None, :])).real
 
 
 def shifted(image, shift):
@@ -374,5 +413,4 @@ def shifted(image, shift):
     import cupy
 
     rows, cols = image.shape
-    ramp = cupy.fft.fftfreq(rows)[:, None] * shift[0] + cupy.fft.fftfreq(cols)[None, :] * shift[1]
-    return cupy.fft.ifft2(cupy.fft.fft2(image) * cupy.exp(-2j * cupy.pi * ramp)).real
+    return _shifted_fft(cupy.fft.fft2(image), shift, cupy.fft.fftfreq(rows), cupy.fft.fftfreq(cols))

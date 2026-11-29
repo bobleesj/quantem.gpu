@@ -233,3 +233,106 @@ def test_flagged_pixels_are_filled_when_no_mask_is_announced():
         assert decoded[3, 9, 9] == 65535                    # left as measured
     finally:
         live.release()
+
+
+def test_mean_pattern_uses_detector_total_without_decoding_encoded_chunks(monkeypatch):
+    """mean_pattern() runs in O(1) over encoded chunks + tail without decoding encoded payloads."""
+    from quantem.gpu.resident.cuda.counts import StreamedCounts
+
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA hardware required")
+    raw = (cp.arange(4608 * 16 * 16, dtype=cp.uint32) % 65536).astype(cp.uint16).reshape(-1, 16, 16)
+    flags = np.zeros((16, 16), np.uint32)
+    flags[1, 2] = 1
+    live = LiveEncoder((9, 512), (16, 16), pixel_mask=flags, hot_pixel_correction="none")
+    session = live.detector_session()
+    decoded_ranges = []
+    orig_decode = StreamedCounts.decode_scan_range_device
+
+    def tracked_decode(self, first, stop, **kwargs):
+        decoded_ranges.append((first, stop))
+        return orig_decode(self, first, stop, **kwargs)
+
+    monkeypatch.setattr(StreamedCounts, "decode_scan_range_device", tracked_decode)
+    try:
+        for count in (128, 4096, 4352):
+            live.add(live.received, raw[live.received:count].copy())
+            got = session.mean_pattern()
+            expected = (
+                (raw[:count].sum(0, dtype=cp.uint64) * cp.asarray(flags == 0)).astype(cp.float64) / count
+            ).astype(cp.float32).get()
+            np.testing.assert_array_equal(got, expected)
+        assert decoded_ranges == []
+    finally:
+        session.close()
+        live.release()
+
+
+def test_chunk_encode_does_not_hold_live_lock_against_concurrent_readers(monkeypatch):
+    """Concurrent preview reads can acquire live.lock while a full chunk is ANS encoding."""
+    from quantem.gpu.resident.cuda.counts import StreamedCounts
+
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA hardware required")
+    raw = (cp.arange(4352 * 8 * 8, dtype=cp.uint32) % 65536).astype(cp.uint16).reshape(-1, 8, 8)
+    live = LiveEncoder((16, 512), (8, 8))
+    live.add(0, raw[:256].copy())
+    session = live.detector_session()
+    in_encode, release_encode = threading.Event(), threading.Event()
+    orig_append = StreamedCounts.append
+    errors = []
+
+    def paused_append(self, batch):
+        in_encode.set()
+        assert release_encode.wait(5)
+        return orig_append(self, batch)
+
+    def producer():
+        try:
+            live.add(256, raw[256:4352].copy())
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(StreamedCounts, "append", paused_append)
+    worker = threading.Thread(target=producer, daemon=True)
+    worker.start()
+    try:
+        assert in_encode.wait(5)
+        # While chunk encode is paused, readers can snapshot and read arrived frames without blocking.
+        snap = live.memory_snapshot()
+        assert snap["received"] == 256
+        np.testing.assert_array_equal(session.frame(100), raw[100].get())
+        assert worker.is_alive()
+    finally:
+        release_encode.set()
+        worker.join(timeout=5)
+        session.close()
+        live.release()
+    assert not worker.is_alive() and not errors
+
+
+def test_tail_masked_sum_reuses_cached_compute_and_mask_indices():
+    """Repeated tail polls reuse the CudaKernelCompute instance and uploaded GPU mask indices."""
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA hardware required")
+    raw = (cp.arange(512 * 16 * 16, dtype=cp.uint32) % 65536).astype(cp.uint16).reshape(-1, 16, 16)
+    live = LiveEncoder((8, 64), (16, 16))
+    session = live.detector_session()
+    mask = np.indices((16, 16)).sum(0) % 2 == 0
+    try:
+        live.add(0, raw[:128].copy())
+        _ = session.masked_sum(mask)
+        first_compute = session._tail_compute
+        assert first_compute is not None and len(session._tail_mask_indices) == 1
+        live.add(128, raw[128:256].copy())
+        image = session.masked_sum(mask).reshape(-1)
+        assert session._tail_compute is first_compute
+        assert len(session._tail_mask_indices) == 1
+        expected = raw[:256, cp.asarray(mask)].sum(1, dtype=cp.uint64).astype(cp.float32).get()
+        np.testing.assert_array_equal(image[:256], expected)
+    finally:
+        session.close()
+        live.release()

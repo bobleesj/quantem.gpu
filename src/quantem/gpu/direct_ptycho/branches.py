@@ -427,7 +427,7 @@ class RotationBranches:
     def _show_panels(self, figure, axes, upsample, cmap="inferno", *, zoom=1, atom_columns=False) -> None:
         """Draw ``upsampled_phases`` on ``axes`` (branch order) with one colorbar for the row (the panels share their
         limits); ``atom_columns`` circles the columns at scan pixels times the factor."""
-        from quantem.core.visualization import show_2d
+        from quantem.gpu.display._compat import show_2d
 
         centred = [phase.astype(np.float64) - phase.astype(np.float64).mean()
                    for phase in self.upsampled_phases(upsample)]

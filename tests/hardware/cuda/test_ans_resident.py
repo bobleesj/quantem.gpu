@@ -458,3 +458,37 @@ def test_detector_total_covers_the_whole_scan_or_raises(layout):
     source.release_scans_before(1024)
     with pytest.raises(ValueError, match="released"):
         source.detector_total_device()
+
+
+def test_cropped_scan_region_read_matches_dense_and_detects_corrupted_stream():
+    """Cropped scan_region reads match exact bits and still surface stream decode errors."""
+    import torch
+    from quantem.gpu.io.dataset import Dataset4dstem
+    from quantem.gpu.io.read import read
+
+    shape = (64, 64, 16, 16)
+    raw = cp.random.default_rng(19).poisson(6, size=shape).astype(cp.uint16)
+    source = StreamedCounts(shape, np.uint16)
+    source.append(cp.ascontiguousarray(raw.reshape(-1, 16, 16)))
+    ds = Dataset4dstem(source, {"dtype": "uint16"})
+    try:
+        for scan_region in ((8, 40, 12, 44), (5, 6, 3, 17)):
+            got_torch = read(ds, scan_region=scan_region)
+            assert torch.equal(got_torch, torch.from_dlpack(raw[scan_region[0]:scan_region[1], scan_region[2]:scan_region[3]]))
+            got_det = read(ds, scan_region=scan_region, detector_region=(2, 14, 4, 12))
+            assert torch.equal(got_det, torch.from_dlpack(raw[scan_region[0]:scan_region[1], scan_region[2]:scan_region[3], 2:14, 4:12]))
+            got_native = read(ds, scan_region=scan_region, output="native")
+            assert bool(cp.array_equal(got_native, raw[scan_region[0]:scan_region[1], scan_region[2]:scan_region[3]]))
+        # Corrupt one non-constant stream and verify the shared error flag raises once.
+        chunk = source.chunks[0]
+        _, offsets, models, *_ = chunk.arrays
+        ans_streams = cp.where(models < 64)[0]
+        assert ans_streams.size > 0
+        victim = int(ans_streams[0].get())
+        saved = int(offsets[victim + 1].get())
+        offsets[victim + 1] = int(offsets[victim].get()) + 1
+        with pytest.raises(ValueError, match="failed reconstruction"):
+            read(ds, scan_region=(0, 16, 4, 20))
+        offsets[victim + 1] = saved
+    finally:
+        source.release()

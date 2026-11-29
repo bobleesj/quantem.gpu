@@ -1285,3 +1285,98 @@ def test_a_rolling_series_keeps_every_scans_shift_time_and_piezo_and_fits_drift_
     drift = placed.drift()                  # one pixel (0.02 nm) a scan on each axis, 10 s apart
     np.testing.assert_allclose(drift["velocity"], [0.002, -0.002])
     assert drift["velocity_unit"] == "nm/s" and "Piezo x (nm)" not in placed.report()
+
+
+def test_failed_frame_flushes_gpu_pools_in_finally(monkeypatch, tmp_path):
+    """An OOM or runtime failure inside _add still clears CuPy and PyTorch CUDA caches."""
+    from quantem.gpu.direct_ptycho import stream as stream_module
+
+    freed = []
+    data = SimpleNamespace(metadata={"series": "oom"}, shape=(2, 2, 2, 2), close=lambda: None)
+    fit = SimpleNamespace(optimizer={"coordinates": [0.] * 28, "bounds": [(-1., 1.)] * 28},
+                          aberrations={"C10_nm": 0., "C12_nm": 0., "phi12_deg": 0.},
+                          sample_tilt_mrad=(0., 0.), depth_spread_nm=0.,
+                          scan_detector_rotation_deg=0., scan_detector_rotation_flipped=False,
+                          phase_limits=(-1., 1.))
+    monkeypatch.setattr(stream_module, "cp", SimpleNamespace(
+        cuda=SimpleNamespace(runtime=SimpleNamespace(getDevice=lambda: 0),
+                             Device=lambda: SimpleNamespace(synchronize=lambda: None)),
+        get_default_memory_pool=lambda: SimpleNamespace(free_all_blocks=lambda: freed.append("cupy")),
+    ))
+    monkeypatch.setattr(stream_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(stream_module.torch.cuda, "empty_cache", lambda: freed.append("torch"))
+    monkeypatch.setattr(FakeSession, "_resolve_upsample", lambda self, upsample: 1)
+    monkeypatch.setattr(stream_module._FrameStep, "run", lambda *args: (_ for _ in ()).throw(RuntimeError("oom")))
+    with pytest.raises(RuntimeError, match="oom"):
+        stream_module.series(FakeSession(), [data], fit, refit="none", method="phase",
+                             upsample=1, show=False, verbose=False)
+    assert freed == ["cupy", "torch"]
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_closed_views_are_released_via_weakref(monkeypatch, tmp_path):
+    """Dropping an interactive view allows GC and prunes it from _state.views on the next _redraw."""
+    import gc
+    import quantem.widget
+    from quantem.gpu.direct_ptycho.stream import DirectPtychoSeries
+
+    class FakeView:
+        def __init__(self, images, **kwargs):
+            self.images = images
+            self.labels = kwargs.get("labels")
+            self.title = kwargs.get("title")
+            self.pixel_size = None
+            self.pixel_unit = None
+            self.vmins = None
+            self.vmaxs = None
+
+        def set_image(self, images, *, labels=None):
+            self.images = images
+            self.labels = labels
+
+    monkeypatch.setattr(quantem.widget, "Show2D", FakeView)
+    sources, fit = fake_stream(monkeypatch, tmp_path)
+    FakeSession.runs, FakeSession.open = [], 0
+    growing = DirectPtychoSeries._begin(FakeSession(), fit, refit="defocus", method="phase",
+                                        upsample="auto", save_dir=None, show=False, strengths={})
+    viewer = growing.show(interactive=True)
+    assert len(growing._state.views) == 1 and len(growing._state.blank) == 1
+    del viewer
+    gc.collect()
+    growing.add(sources[0])
+    assert len(growing._state.views) == 0 and len(growing._state.blank) == 0
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_incremental_window_canvas_skips_redundant_shifts(monkeypatch):
+    """Incremental _window_canvas only shifts newly arrived frames and matches full rebuild."""
+    import cupy
+    from quantem.gpu.direct_ptycho import stream as stream_module
+
+    rng = np.random.default_rng(7)
+    stack = cupy.asarray(rng.standard_normal((8, 32, 32)), dtype=cupy.float32)
+    shifts = np.column_stack([np.arange(8) * 0.6, -np.arange(8) * 0.3])
+    shift_calls = []
+    real_shifted = stream_module.shifted
+
+    def tracked_shifted(image, delta):
+        shift_calls.append(tuple(float(v) for v in delta))
+        return real_shifted(image, delta)
+
+    monkeypatch.setattr(stream_module, "shifted", tracked_shifted)
+    canvas = None
+    for stop in range(1, 9):
+        start = max(0, stop - 4)
+        shift_calls.clear()
+        canvas = stream_module._window_canvas(
+            stack[start:stop], shifts[start:stop], (True,) * (stop - start),
+            start_index=start, previous=canvas,
+        )
+        # Frame 0 never calls shifted; every subsequent frame shifts only the 1 new frame.
+        assert len(shift_calls) == (0 if stop == 1 else 1)
+        expected = stream_module._window_canvas(
+            stack[start:stop], shifts[start:stop], (True,) * (stop - start),
+            start_index=start,
+        )
+        cupy.testing.assert_array_equal(stream_module._combined(canvas), stream_module._combined(expected))
+        cupy.testing.assert_array_equal(canvas.cover, expected.cover)
