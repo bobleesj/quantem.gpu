@@ -1,6 +1,7 @@
 """Header-only inspection for 4D-STEM sources."""
 
 import math
+import re
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -19,6 +20,31 @@ from quantem.gpu.io.digitalmicrograph import NoDiffractionImage, read_dm_source
 from quantem.gpu.io.metadata_display import calibration_rows
 from quantem.gpu.io.representation import DataRepresentation
 from quantem.gpu.resident.cuda.paired import QUERY_ABI, _read_header
+
+
+_NXMX_FRAME_DATASET = re.compile(r"entry/data/data(_\d{6})?")
+
+
+def _is_nxmx_frame_stack(name: str, dataset: h5py.Dataset) -> bool:
+    """Return whether a 4D dataset is an NXmx frame stack rather than a 4D scan.
+
+    DECTRIS-DAQ masters store frames as ``(frames, channels, rows, columns)`` at
+    ``entry/data/data`` with one threshold channel. Its first two axes are not
+    a scan grid, so the raster must come from the frame count instead.
+
+    Parameters
+    ----------
+    name : str
+        Dataset path relative to the file root, as ``visititems`` reports it.
+    dataset : h5py.Dataset
+        The 4D dataset.
+
+    Returns
+    -------
+    bool
+        True for a single-channel detector frame stack under ``entry/data``.
+    """
+    return bool(_NXMX_FRAME_DATASET.fullmatch(name.lstrip("/"))) and dataset.shape[1] == 1
 
 
 @dataclass(frozen=True)
@@ -201,7 +227,8 @@ def inspect(
                     shape = selected.shape
                 candidates.append((selected.name, shape, selected.dtype))
             def visit(name, value):
-                if isinstance(value, h5py.Dataset) and value.ndim == 4:
+                if (isinstance(value, h5py.Dataset) and value.ndim == 4
+                        and not _is_nxmx_frame_stack(name, value)):
                     candidates.append((name, value.shape, value.dtype))
             if dataset_path is None:
                 source.visititems(visit)
@@ -248,6 +275,13 @@ def inspect(
         pixel_mask = None
     if scan_shape is None and metadata.get("scan_shape") is not None:
         scan_shape = metadata["scan_shape"]
+    if scan_shape is None and readiness.actual_frames:
+        # Masters without ``ntrigger`` (DECTRIS-DAQ NXmx) record no raster; a square frame
+        # count is read as a square scan, the same rule ``get_metadata`` applies to ``ntrigger``.
+        side = math.isqrt(int(readiness.actual_frames))
+        if side * side == int(readiness.actual_frames):
+            scan_shape = (side, side)
+            metadata["scan_shape"] = scan_shape
     ready, reason, action = readiness.ready, readiness.reason, readiness.action
     if ready and scan_shape is None:
         # A complete acquisition still cannot be loaded until its raster is known.

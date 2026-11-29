@@ -25,7 +25,7 @@ import torch
 
 from quantem.gpu.device.cuda_runtime import cuda_device_index
 from quantem.gpu.device.metal_runtime import numpy_view, shared_array
-from quantem.gpu.formats.hdf5.frames import detector_sources
+from quantem.gpu.formats.hdf5.frames import detector_sources, is_bitshuffle_frame_dataset
 from quantem.gpu.formats.hdf5.master import HOT_PIXEL_CORRECTION_ATTRIBUTE
 from quantem.gpu.formats.qem import metadata as qem_metadata
 from quantem.gpu.formats.qem.snapshot import BIT_CODEC, BIT_DTYPES, FLOAT_CODEC, INTEGER_CODEC, encode_valid
@@ -616,18 +616,8 @@ def load_hdf5_array_resident(
             datasets = [handle[f"entry/data/{source.name}"] for source in detector_sources(handle)]
         if not datasets:
             return None
-        direct = all(
-            data.ndim == 3
-            and data.chunks is not None
-            and data.chunks[0] == 1
-            # 32008 is the registered HDF5 filter id of bitshuffle+LZ4.
-            and 32008
-            in {
-                data.id.get_create_plist().get_filter(index)[0]
-                for index in range(data.id.get_create_plist().get_nfilters())
-            }
-            for data in datasets
-        )
+        # One bitshuffle+LZ4 chunk per frame, stored or behind a virtual dataset: decoded on the GPU.
+        direct = all(is_bitshuffle_frame_dataset(data) for data in datasets)
         # Keep the existing accelerated bitshuffle/LZ4 reader for its native layout.
         if (
             selected is None
@@ -688,6 +678,14 @@ def load_hdf5_array_resident(
                         result,
                         source_sel=np.s_[local : local + end - cursor],
                         dest_sel=np.s_[cursor - first : end - first],
+                    )
+                elif data.shape[1] == 1:
+                    # A single-channel stack: a matching 4D destination keeps HDF5 off its slow
+                    # shape-converting path (about 4x slower for (frames, 1, rows, columns)).
+                    block = result[cursor - first : end - first]
+                    data.read_direct(
+                        block.reshape(block.shape[0], 1, *block.shape[1:]),
+                        source_sel=np.s_[local : local + end - cursor],
                     )
                 else:
                     _read_four_dimensional_frames(

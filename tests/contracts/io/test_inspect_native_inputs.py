@@ -171,3 +171,48 @@ def test_master_with_a_non_square_frame_count_asks_for_the_scan_shape(monkeypatc
     assert shaped.ready and shaped.scan_shape == (2, 3)
     with pytest.raises(ValueError, match=r"do not form a square scan.*Pass scan_shape"):
         io.load(master, verbose=False)
+
+
+def _write_nxmx_master(tmp_path, n_frames, *, virtual):
+    """Write a DECTRIS-DAQ style master: ``(frames, 1, rows, columns)``, no ``ntrigger``."""
+    frames = np.arange(n_frames * 8 * 6, dtype=np.uint16).reshape(n_frames, 1, 8, 6)
+    master = tmp_path / "nxmx_master.h5"
+    with h5py.File(master, "w") as source:
+        source["entry/definition"] = b"NXmx"
+        source["entry/data/channel"] = np.array([b"threshold_1"])
+        if not virtual:
+            source["entry/data/data"] = frames
+            return master
+        half = n_frames // 2
+        layout = h5py.VirtualLayout(shape=frames.shape, dtype=frames.dtype)
+        for index, (start, stop) in enumerate([(0, half), (half, n_frames)], start=1):
+            chunk = tmp_path / f"nxmx_data_{index:06d}.h5"
+            with h5py.File(chunk, "w") as handle:
+                handle["entry/data/data"] = frames[start:stop]
+            layout[start:stop] = h5py.VirtualSource(
+                chunk.name, "entry/data/data", shape=(stop - start, *frames.shape[1:])
+            )
+        source["entry/data"].create_virtual_dataset("data", layout)
+    return master
+
+
+@pytest.mark.parametrize("virtual", [False, True])
+def test_nxmx_frame_stack_is_not_read_as_a_four_dimensional_scan(tmp_path, virtual):
+    """A single-channel NXmx stack of 16 frames is a 4 x 4 scan, not 16 x 1."""
+    master = _write_nxmx_master(tmp_path, 16, virtual=virtual)
+    info = io.inspect(master)
+    assert info.ready, info.reason
+    assert info.scan_shape == (4, 4)
+    assert info.detector_shape == (8, 6)
+    assert info.actual_frames == 16
+    shaped = io.inspect(master, scan_shape=(2, 8))
+    assert shaped.ready and shaped.scan_shape == (2, 8)
+
+
+def test_nxmx_frame_stack_with_a_non_square_count_asks_for_the_scan_shape(tmp_path):
+    master = _write_nxmx_master(tmp_path, 6, virtual=False)
+    info = io.inspect(master)
+    assert not info.ready and info.scan_shape is None
+    assert info.action == "Pass scan_shape=(rows, columns) to io.load."
+    shaped = io.inspect(master, scan_shape=(2, 3))
+    assert shaped.ready and shaped.scan_shape == (2, 3)
