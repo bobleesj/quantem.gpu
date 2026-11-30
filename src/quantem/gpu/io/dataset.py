@@ -3,7 +3,7 @@
 import json
 import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -915,7 +915,11 @@ def _set_microscope_or_frozen(self, name: str, value) -> None:
         else:
             self.metadata["scan_region"] = tuple(int(edge) for edge in value)
     else:
-        _frozen_setattr(self, name, value)
+        raise FrozenInstanceError(f"cannot assign to field {name!r}")
+
+
+def _del_frozen(self, name: str) -> None:
+    raise FrozenInstanceError(f"cannot delete field {name!r}")
 
 
 for _name in MICROSCOPE:
@@ -926,8 +930,8 @@ Dataset4dstem.scan_detector_rotation_deg = property(
 Dataset4dstem.scan_region = property(
     lambda self: self.metadata.get("scan_region"),
     doc="The region picked in browse(), (row start, row stop, col start, col stop), else None: the box as last dragged.")
-_frozen_setattr = Dataset4dstem.__setattr__
 Dataset4dstem.__setattr__ = _set_microscope_or_frozen
+Dataset4dstem.__delattr__ = _del_frozen
 
 
 def resident_metadata(shape, dtype, resident_bytes: int, *, backend: str, representation: str = "encoded") -> dict:

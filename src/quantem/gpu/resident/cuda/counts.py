@@ -649,8 +649,14 @@ class StreamedCounts:
 
     def release(self) -> None:
         """Drop this owner's references without invalidating active borrowed sessions."""
+        import cupy as cp
+
         self._parked = None
         self._blocks = None
         self.chunks.clear()
         self._detector_total = None
         self.is_released = True
+        with cp.cuda.Device(self.device):
+            # Return page-locked host copies and pooled device blocks once a scan is retired.
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+            cp.get_default_memory_pool().free_all_blocks()
