@@ -51,11 +51,25 @@ def test_calibration_summary_and_atomic_override():
     assert "Overridden" in data._repr_html_()
 
 
+@pytest.mark.parametrize("defocus_nm", [10.15, -10.15, 0.0])
+def test_calibration_shows_defocus_recorded_at_go(defocus_nm):
+    data = Dataset4dstem(
+        np.zeros((2, 3, 4, 5), np.uint16),
+        {"optics": {"defocus_nm": defocus_nm, "source": "AutoScript at Go"}},
+    )
+    assert data.calibration.table().loc["Defocus (C10)"].to_dict() == {
+        "Value": defocus_nm,
+        "Unit": "nm",
+        "Source": "Microscope (recorded at Go)",
+    }
+
+
 def test_unknown_calibration_does_not_prevent_raw_inspection():
     values = np.ones((2, 3, 4, 5), np.uint16)
     data = Dataset4dstem(values, {})
     assert set(data.calibration.table().Source) == {"Not recorded"}
     assert data.calibration.voltage_kV is None
+    assert data.calibration.table().loc["Defocus (C10)", "Value"] == "Not recorded"
     np.testing.assert_array_equal(data.read().numpy(), values)
     assert "Not recorded" in data._repr_html_()
 

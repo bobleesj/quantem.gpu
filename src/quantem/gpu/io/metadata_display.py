@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 CALIBRATION_LABELS = {
     "voltage_kV": "Accelerating voltage",
     "semiangle_mrad": "Convergence semiangle",
+    "defocus_nm": "Defocus (C10)",
     "scan_sampling_A": "Scan step (row, col)",
     "detector_sampling_mrad": "Detector step (row, col)",
     "detector_sampling_inv_A": "Detector step (row, col)",
@@ -36,6 +37,7 @@ CALIBRATION_LABELS = {
 CALIBRATION_UNITS = {
     "voltage_kV": "kV",
     "semiangle_mrad": "mrad",
+    "defocus_nm": "nm",
     "scan_sampling_A": "angstrom",
     "detector_sampling_mrad": "mrad per pixel",
     "detector_sampling_inv_A": "1/angstrom per pixel",
@@ -103,6 +105,12 @@ def calibration_rows(metadata: dict) -> dict:
             origin = FROM_SYSTEM
         return {"Value": value, "Unit": unit, "Metadata": origin}
 
+    optics = metadata.get("optics") or {}
+    defocus_nm = optics.get("defocus_nm")
+    defocus_row = row(defocus_nm, CALIBRATION_UNITS["defocus_nm"])
+    if defocus_nm is not None and optics.get("source") == "AutoScript at Go":
+        defocus_row["Metadata"] = FROM_SYSTEM
+
     detector_key = (
         "detector_sampling_inv_A" if metadata.get("detector_sampling_inv_A") is not None else "detector_sampling_mrad"
     )
@@ -116,6 +124,7 @@ def calibration_rows(metadata: dict) -> dict:
             CALIBRATION_UNITS["semiangle_mrad"],
             ("illumination_system/semi_convergence_angle",), positive=True
         ),
+        CALIBRATION_LABELS["defocus_nm"]: defocus_row,
         CALIBRATION_LABELS["scan_sampling_A"]: row(
             metadata.get("scan_sampling_A"), CALIBRATION_UNITS["scan_sampling_A"], SCAN_PIXEL_SIZE, positive=True
         ),
@@ -185,7 +194,7 @@ def calibration_table(metadata: dict) -> "pd.DataFrame":
 
     rows = calibration_rows(metadata)
     labels = dict.fromkeys(CALIBRATION_LABELS[name] for name in
-                           ("voltage_kV", "semiangle_mrad", "scan_sampling_A", "detector_sampling_mrad",
+                           ("voltage_kV", "semiangle_mrad", "defocus_nm", "scan_sampling_A", "detector_sampling_mrad",
                             "bright_field_center_px", "bright_field_edge_radius_px")
                            if CALIBRATION_LABELS[name] in rows)
     table = {label: {"Value": display_value(rows[label]["Value"]), "Unit": rows[label]["Unit"], "Source": rows[label]["Metadata"]}
