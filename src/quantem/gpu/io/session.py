@@ -336,7 +336,7 @@ class Session:
         """A scan put together from the parts that hold its patterns: their chunks, in order, as one dataset of the
         scan's own shape (1 x patterns when it ended early). The two newest parts stay open between scans."""
         from quantem.gpu.io.load import load
-        from quantem.gpu.streaming import chunks_of, dataset_of
+        from quantem.gpu.io.parts import chunks_of, dataset_of
 
         chunks, first = [], None
         for piece in row["pieces"]:

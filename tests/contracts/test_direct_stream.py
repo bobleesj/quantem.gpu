@@ -82,7 +82,7 @@ def test_place_recovers_each_shift_and_sums_the_frames_in_register():
     the noise averaged down by sqrt(6)."""
     import cupy
 
-    from quantem.gpu.drift import shifted
+    from quantem.gpu.direct_ptycho._register import shifted
     from quantem.gpu.direct_ptycho.stream import (
         CONFIDENCE,
         _add,
@@ -127,7 +127,7 @@ def test_align_replaces_the_live_shifts_with_the_pairwise_drift():
     rebuilds the combined image from it."""
     import cupy
 
-    from quantem.gpu.drift import shifted
+    from quantem.gpu.direct_ptycho._register import shifted
     from quantem.gpu.direct_ptycho.stream import DirectPtychoSeries, _add, _combined, _start
 
     rows, sampling = 256, (0.2, 0.2)
@@ -209,7 +209,7 @@ def fake_stream(monkeypatch, tmp_path, rows=256, noise_frames=()):
     in noise_frames shows noise only, so its registration cannot be confident."""
     import cupy
 
-    from quantem.gpu.drift import shifted
+    from quantem.gpu.direct_ptycho._register import shifted
     from quantem.gpu.direct_ptycho import stream as stream_module
 
     specimen = lattice_image(rows, 0.2, seed=5)

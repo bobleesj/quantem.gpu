@@ -10,7 +10,7 @@ trust-region refinement as the full fit. On the measured series this is about 0.
 per-frame time is dominated by reading the compressed acquisition, far inside the 13 s scan.
 
 Each new phase is also placed live: registered against the frame placed before it by the lattice-safe band
-registration of quantem.gpu.drift, with Bragg-spot bands from the first frame, and added in register to a
+lattice-safe band registration, with Bragg-spot bands from the first frame, and added in register to a
 combined image that grows with the drift. On the measured series this adds 0.013 s a frame (median) and
 agrees with the full pairwise drift to 0.09 Å over 107 Å of drift; ``DirectPtychoSeries.align`` then re-places every frame by that pairwise drift.
 
@@ -42,7 +42,7 @@ import torch
 
 from quantem.gpu import io
 from quantem.gpu.device.cuda_runtime import cp
-from quantem.gpu.drift import bands, peaks, prepared, register_spectra, shifted, spots
+from quantem.gpu.direct_ptycho._register import bands, peaks, prepared, register_spectra, shifted, spots
 from quantem.gpu.resident.hot_pixels import hot_pixel_outcome
 from quantem.gpu.direct_ptycho._annular_detector import annular_counts, annular_limits
 from quantem.gpu.direct_ptycho.direct_workflow import settings as direct_settings
@@ -888,7 +888,7 @@ class DirectPtychoSeries:
     @_locked
     def align(self):
         """The final pass: every pair of frames up to three apart by its own lattice-safe search,
-        solved by least squares (quantem.gpu.drift.drift), which outvotes a pair that took a wrong
+        solved by least squares, which outvotes a pair that took a wrong
         lattice image where the live pass, one frame against the last, cannot. Measured on the direct ptychography
         phase; replaces shifts_A (specimen displacement against frame 0, Å), places every frame and
         rebuilds each combined image with it; returns the Drift with its pairs, closure and σ. Frames
@@ -896,7 +896,7 @@ class DirectPtychoSeries:
         if self.max_frames is not None:
             raise RuntimeError(f"align() needs complete history; this series retains max_frames={self.max_frames}. "
                                "Build a new series from saved scans with max_frames=None for post-hoc alignment.")
-        from quantem.gpu.drift import drift
+        from quantem.gpu.direct_ptycho._register import drift
 
         found = drift(torch.from_dlpack(self.phase), list(range(len(self.frames))), sampling_A=self.object_sampling_A)
         self._freeze()
