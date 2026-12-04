@@ -402,11 +402,12 @@ def _packed_u16_pipeline():
     """Compile the scratch-free uint16 decode kernel on first use.
 
     The fused full-uint16 path decodes LZ4 and unshuffles bit planes in one
-    dispatch. Its kernel lives in ``qh5idx.metal``, which native Swift also
-    compiles, so it is not part of the bslz4 library.
+    dispatch. Its kernel lives in ``decode_packed_u16.metal``, kept separate
+    from the full Swift ``qh5idx.metal`` library so Python MPS first-use
+    compilation stays fast.
     """
     name = "h5lz4dc_unshuffle_u16_single_block_packed_h5"
-    return metal_pipelines((_KERNELS / "qh5idx.metal").read_text(), (name,))[name]
+    return metal_pipelines((_KERNELS / "decode_packed_u16.metal").read_text(), (name,))[name]
 
 
 def _set_u32(encoder, index: int, value: int) -> None:
