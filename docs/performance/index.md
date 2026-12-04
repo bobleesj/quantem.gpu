@@ -42,4 +42,4 @@ API and kernel documentation remains in its existing guide, not copied here.
 
 Previous published report URLs redirect to their new locations, including
 section fragments. The [optimization ledger](../maintainer/backend-optimization-matrix.md)
-and [historical archive](../maintainer/history/index.md) retain broader records.
+retains broader cross-backend records.

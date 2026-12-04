@@ -211,21 +211,20 @@ are dated records, not timings of the current `io.load`.
 
 ## Platform profile, 2026-08
 
-The August 2026 cross-platform load, screening, resident-product and direct ptychography profile is archived in
-[Platform profile, 2026-08](../maintainer/history/platform-profile-2026-08.md).
+The August 2026 cross-platform load, screening, resident-product and direct ptychography profile is preserved in git history (`docs/maintainer/history/platform-profile-2026-08.md`).
 
 ## Historical and rejected results
 
 The 2026-08 tables are archived. Older campaigns are retained once in their
-domain-specific maintainer records instead of being copied into this page.
+domain-specific maintainer records (or git history) instead of being copied into this page.
 
 | Record | Status | Canonical owner |
 |---|---|---|
 | Earlier three-host full-scan campaign | Superseded for current headline timing; still useful same-fixture history | [Load acceptance evidence](../maintainer/backend-4dstem-load-checklist.md) |
 | July native CUDA/MPS IO and compressed-save work | Historical diagnostic; some host/storage fields were not retained | [Optimization ledger](../maintainer/backend-optimization-matrix.md) |
-| WebGPU local-file, selected-block, and display campaigns | Historical implementation evidence, not current full-stack or physical-8-GB signoff | [Optimization ledger](../maintainer/backend-optimization-matrix.md) and [WebGPU history](../maintainer/history/index.md) |
+| WebGPU local-file, selected-block, and display campaigns | Historical implementation evidence, not current full-stack or physical-8-GB signoff | [Optimization ledger](../maintainer/backend-optimization-matrix.md) |
 | WebGPU full-native batch-2 load candidate | Refuted for performance: exact output but prepared-index/source-pages-unspecified p50/p95/max `1.128484/1.140200/1.141501 s` missed the strict subsecond gate and did not replace the accepted `1.080860 s` single observation | Sealed evidence `75eec9cccd5c1a9814068a83a23e67253227a363` |
-| Direct ptychography size sweeps and rejected kernel layouts | Historical or rejected unless promoted into the current table above | [direct ptychography performance history](../maintainer/history/direct-performance-to-2026-10-18.md) |
+| Direct ptychography size sweeps and rejected kernel layouts | Historical or rejected unless promoted into the current table above | Git history (`docs/maintainer/history/direct-performance-to-2026-10-18.md`) |
 | Physical M2 Air application loading | Separate application-level evidence; never substituted for a library benchmark | [M2 Air Metal evidence](../maintainer/m2-air-lz4-match-unroll-2026-08-18.md) |
 | Rejected first-chunk screening and nondeterministic CUDA calibration | Failed scientific gates; retained to prevent repetition, never shown as current speed | [Revision and change ledger](changes.md) and [optimization ledger](../maintainer/backend-optimization-matrix.md) |
 

@@ -13,8 +13,7 @@ pixels, or saved complex64 caches. Those are separate preview/export choices.
 Current behaviour and measurements: [direct ptychography fit methods](../api/direct.md), the
 [kernel registry](../performance/kernels.md), the
 [verified results](../performance/results.md) and the dated
-[direct ptychography reports](../performance/direct/reports/index.md). The measured log of the
-CUDA, MPS, native Metal and WebGPU direct ptychography work up to 2026-10-18, including the
-rejected layouts and kernels, is archived in
-[direct ptychography performance history](history/direct-performance-to-2026-10-18.md); its
-numbers describe retired code and are not current.
+[direct ptychography reports](../performance/direct/reports/index.md). Earlier
+measured logs of CUDA, MPS, native Metal and WebGPU direct ptychography work up to
+2026-10-18 (covering retired layouts and kernels) are preserved in git history and
+are not current.
