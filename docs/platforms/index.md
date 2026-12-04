@@ -79,7 +79,3 @@ select a runtime explicitly so missing hardware and unsupported paths fail
 honestly. Capability status is maintained in [Backend coverage](../backends.md);
 current measurements live in
 [Verified benchmark results](../performance/results.md).
-
-Serving CUDA to another process is not a kernel implementation. See
-[QuantEM.GPU Remote](../remote/index.md) for local loopback and SSH-tunneled
-deployment.

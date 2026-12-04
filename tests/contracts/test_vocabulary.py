@@ -61,7 +61,7 @@ def _public_modules():
 
     names = [name for name in package.__all__ if name not in {"DirectPtycho", "DirectPtychoResult", "__version__"}]
     return [package] + [importlib.import_module(f"quantem.gpu.{name}") for name in
-                        (*names, "direct_ptycho", "remote")]
+                        (*names, "direct_ptycho")]
 
 
 def _names_of(obj, owner):

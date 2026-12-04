@@ -490,7 +490,6 @@ See the [direct ptychography guide](docs/api/direct.md) for trial replay and sav
 | BF, DF, ADF and other virtual detectors | [Detector reductions](docs/kernels/virtual-detectors.md) |
 | CoM, DPC and integrated DPC | [CoM/DPC](docs/kernels/com-dpc-idpc.md) |
 | Phase reconstruction and aberration fitting | [direct ptychography](docs/api/direct.md) |
-| Browse acquisitions on a remote CUDA host | [Remote browsing](docs/remote/index.md) |
 
 Arrays use `I[R_r,R_c,k_r,k_c]`: scan row, scan column, detector row,
 detector column. Coordinates are `(row, column)`. Supported operations differ

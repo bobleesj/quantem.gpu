@@ -4,7 +4,6 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from quantem.gpu import __version__
 from quantem.gpu.formats.qem import validation
 from quantem.gpu.io import convert
 
@@ -65,38 +64,6 @@ def _parser() -> argparse.ArgumentParser:
         help="check .qem integrity and metadata without a GPU",
     )
     validate_command.add_argument("paths", nargs="+", type=Path, help=".qem files to check")
-    serve_command = commands.add_parser(
-        "serve",
-        help="serve native 4D-STEM browsing over loopback",
-        description=(
-            "Serve one remote 4D-STEM folder to a native client. The server "
-            "listens only on 127.0.0.1 and is intended to be reached through SSH."
-        ),
-    )
-    serve_command.add_argument("data_folder", help="folder containing *_master.h5 sessions")
-    device_selection = serve_command.add_mutually_exclusive_group()
-    device_selection.add_argument(
-        "--device",
-        type=int,
-        help="use one CUDA device index",
-    )
-    device_selection.add_argument(
-        "--devices",
-        default="auto",
-        help="CUDA device pool: auto or comma-separated indices (default: auto)",
-    )
-    serve_command.add_argument(
-        "--port", type=int, default=8780,
-        help="loopback port (default: 8780; another local service may already use it, then pass --port)",
-    )
-    serve_command.add_argument(
-        "--implementation-revision",
-        default=__version__,
-        help=(
-            "quantem.gpu revision reported to clients, for example an exact Git "
-            "commit (default: the installed package version)"
-        ),
-    )
     return parser
 
 
@@ -218,50 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if failed else 0
     if args.command == "validate":
         return validation.main([str(path) for path in args.paths])
-    if not 1 <= args.port <= 65_535:
-        raise SystemExit("--port must be between 1 and 65535")
-    if args.device is not None and args.device < 0:
-        raise SystemExit("--device must be zero or greater")
-    if args.device is not None:
-        devices: list[int] | str = [args.device]
-    elif args.devices == "auto":
-        devices = "auto"
-    else:
-        try:
-            devices = list(dict.fromkeys(int(value) for value in args.devices.split(",")))
-        except ValueError as exc:
-            raise SystemExit("--devices must be 'auto' or comma-separated CUDA indices") from exc
-        if not devices or any(device < 0 for device in devices):
-            raise SystemExit("--devices must contain CUDA indices zero or greater")
-    if not Path(args.data_folder).is_dir():
-        raise SystemExit(f"quantem-gpu serve: {args.data_folder} is not a folder")
-    try:
-        import uvicorn
-    except ImportError as exc:
-        raise SystemExit(
-            "Remote viewing requires FastAPI and Uvicorn. Install "
-            "quantem.gpu with the remote extra: "
-            "pip install 'quantem.gpu[cuda,remote]'"
-        ) from exc
-
-    from quantem.gpu.remote import create_app
-
-    app = create_app(
-        args.data_folder,
-        devices=devices,
-        implementation_revision=args.implementation_revision,
-    )
-    service = app.state.browse_service
-    if not service.residency.gpus:
-        raise SystemExit(f"CUDA unavailable: {service.device_error}")
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=args.port,
-        access_log=False,
-        log_level="warning",
-    )
-    return 0
+    raise SystemExit(f"quantem-gpu: unknown command {args.command!r}")
 
 
 if __name__ == "__main__":  # pragma: no cover

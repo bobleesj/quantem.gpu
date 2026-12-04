@@ -11,7 +11,6 @@ Scientists using notebooks can start with the [Python workflow](../python-workfl
 | Implement an operation on a device | [MPS, CUDA, and other backends](../platforms/index.md) |
 | Build a native application | [Native integration](integration.md) |
 | Implement a file reader or writer | [File formats and codecs](file-formats.md) |
-| Run a remote CUDA service | [Remote compute](../remote/index.md) |
 | Verify correctness or inspect measured performance | [Testing and benchmarks](../performance/index.md) |
 | Change the code or documentation | [Contribution workflow](kernel-lifecycle.md) |
 | Reproduce a dated experiment | [Historical records](../maintainer/index.md) |

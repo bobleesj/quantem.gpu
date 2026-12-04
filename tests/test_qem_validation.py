@@ -117,12 +117,3 @@ def test_convert_command_names_a_missing_source_in_one_line(tmp_path):
     with pytest.raises(SystemExit) as stop:
         main(["convert", str(tmp_path / "scan_master.h5")])
     assert stop.value.code == f"quantem-gpu convert: {tmp_path / 'scan_master.h5'} is neither a master file nor a folder."
-
-
-def test_serve_command_refuses_a_missing_data_folder(tmp_path):
-    """A mistyped data folder, expect one quantem-gpu line before any server starts (it used to serve nothing)."""
-    from quantem.gpu.cli import main
-
-    with pytest.raises(SystemExit) as stop:
-        main(["serve", str(tmp_path / "missing"), "--port", "18799"])
-    assert stop.value.code == f"quantem-gpu serve: {tmp_path / 'missing'} is not a folder"

@@ -118,17 +118,6 @@ parts:
         title: Count-ANS container
       - file: developer/paired-resident
         title: Paired-count resident layout
-    - file: remote/index
-      title: QuantEM.GPU Remote
-      sections:
-      - file: remote/deployment
-        title: Deploy a Linux CUDA host
-      - file: remote/connect
-        title: Connect locally or over SSH
-      - file: remote/protocol
-        title: Protocol and integration
-      - file: remote/admission
-        title: GPU admission and residency
     - file: performance/index
       title: Testing and benchmarks
       sections:

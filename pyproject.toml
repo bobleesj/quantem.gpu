@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quantem.gpu"
-version = "0.0.1rc18"
+version = "2026.12.3"
 description = "Multi-backend accelerated STEM load, decompression, and compute for QuantEM"
 readme = "README.md"
 license = "MIT"
@@ -78,10 +78,6 @@ mps = [
 zarr = [
     "numcodecs>=0.13",
 ]
-remote = [
-    "fastapi>=0.115",
-    "uvicorn>=0.30",
-]
 # PyNvVideoCodec is the NVENC writer of movie.cuda; macOS writes MP4 with VideoToolbox instead.
 movie = [
     "imageio-ffmpeg",
@@ -98,14 +94,11 @@ plot = [
 # opencv-python-headless decodes the written MP4s in the NVENC movie tests.
 dev = [
     "matplotlib>=3.8",
-    "fastapi>=0.115",
     "numcodecs>=0.13",
-    "httpx2",
     "opencv-python-headless",
     "optuna==4.9.0",
     "pytest>=8",
     "scipy",
-    "uvicorn>=0.30",
 ]
 docs = [
     "jupyter-book>=1.0,<2",
@@ -150,7 +143,6 @@ include = [
     "tests",
     "README.md",
     "CONTRIBUTING.md",
-    "environment-remote-cuda.yml",
     "pyproject.toml",
 ]
 
