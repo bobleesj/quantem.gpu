@@ -102,6 +102,7 @@ jobs:
               "quantem/gpu/io/hdf5/mps/kernels/bslz4.msl",
               "quantem/gpu/io/hdf5/webgpu/bslz4.ts",
               "quantem/gpu/display/__init__.py",
+              "quantem/gpu/io/hdf5/mps/kernels/decode_packed_u16.metal",
               "quantem/gpu/io/hdf5/mps/kernels/qh5idx.metal",
               "quantem/gpu/resident/mps/kernels/runtime_spatial.msl",
               "quantem/gpu/display/colormaps.json",
@@ -160,7 +161,7 @@ jobs:
           if-no-files-found: error
 
   hardware:
-    name: Direct ptychography acceptance (${{ matrix.backend }})
+    name: Hardware acceptance (${{ matrix.backend }})
     needs: build
     strategy:
       fail-fast: false
@@ -174,7 +175,6 @@ jobs:
       PYTORCH_MPS_FAST_MATH: "0"
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
-      QUANTEM_DIRECT_REFERENCE_PHASE: ${{ matrix.backend == 'cuda' && vars.DIRECT_CUDA_REFERENCE_PHASE || vars.DIRECT_MPS_REFERENCE_PHASE }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -191,35 +191,12 @@ jobs:
           WHEEL=$(find "$PWD/candidate" -name '*.whl')
           "$CHECK_ENV/bin/python" -m pip install "$WHEEL[${{ matrix.backend }}]" \
             --extra-index-url https://test.pypi.org/simple/ \
-            huggingface_hub pytest playwright jupyterlab nbclient
-      - name: Fetch the public benchmark acquisition
+            pytest matplotlib
+      - name: CLI and hardware acceptance tests
         shell: bash
         run: |
-          python - <<'PYCODE'
-          import os
-          from pathlib import Path
-          from huggingface_hub import snapshot_download
-          root = snapshot_download("bobleesj/quantem-data", repo_type="dataset",
-              revision="5925e4b49b2ca28ff82d6d5a6b9a8bfea9edfb20",
-              allow_patterns="4dstem/gold_512/*")
-          with open(os.environ["GITHUB_ENV"], "a") as output:
-              print("QUANTEM_DIRECT_RELEASE_SOURCE=" + str(Path(root) / "4dstem/gold_512/gold_004_master.h5"), file=output)
-          PYCODE
-      - name: Full-data joint fitting and repeated reconstruction
-        shell: bash
-        run: |
-          test -f "${QUANTEM_DIRECT_REFERENCE_PHASE:?Configure the approved public-gold Auto phase reference for this runner}"
-          quantem-gpu benchmark-direct "$QUANTEM_DIRECT_RELEASE_SOURCE" \
-            --require-installed --backend "${{ matrix.backend }}" \
-            --semiangle-mrad 30 --scan-sampling-a 0.5 --detector-sampling-mrad 0.46 \
-            --reference-phase "$QUANTEM_DIRECT_REFERENCE_PHASE" \
-            --out "$RUNNER_TEMP/direct-${{ matrix.backend }}.json"
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: direct-${{ matrix.backend }}
-          path: ${{ runner.temp }}/direct-${{ matrix.backend }}.json
-          if-no-files-found: error
+          quantem-gpu --help
+          python -m pytest -q "tests/hardware/${{ matrix.backend }}"
 
   testpypi:
     name: Publish qualified quantem.gpu

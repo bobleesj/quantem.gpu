@@ -37,6 +37,31 @@ _CUDA_MAX_STAGING_SCANS = 16384
 _CUDA_MIN_STAGING_SCANS = 64          # the smallest decode block (a small GPU), positions
 
 
+def _prepare_cuda_loader() -> None:
+    """Initialize reusable loader code before an acquisition arrives.
+
+    No source is opened and no detector counts are allocated. Empty header
+    arrays select the same compiled parser as bounded reads; the existing
+    codec modules and small shared coding tables retain their normal caches.
+    The caller must select its device before preparing the loader.
+    """
+    from quantem.gpu.formats.hdf5.frames import parse_headers
+    from quantem.gpu.io.hdf5.cuda.decode import kernel
+    from quantem.gpu.resident.cuda.counts import kernels, tables
+
+    empty_bytes = np.empty(0, dtype=np.uint8)
+    empty_words = np.empty(0, dtype=np.uint32)
+    empty_offsets = np.empty(0, dtype=np.uint64)
+    parse_headers(
+        empty_bytes, empty_words, empty_offsets, empty_words, empty_words, 0, 1,
+    )
+    kernel("h5lz4dc_batched")
+    selected = cp.cuda.Device().id
+    kernels(selected)
+    tables(selected)
+    cp.cuda.get_current_stream().synchronize()
+
+
 def load_h5_ans(
     path,
     *,
