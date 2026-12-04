@@ -4,7 +4,6 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from quantem.gpu import __version__
 from quantem.gpu.formats.qem import validation
 from quantem.gpu.io import convert
 
@@ -16,22 +15,6 @@ def _parser() -> argparse.ArgumentParser:
         description="Accelerated 4D-STEM compute services.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    benchmark = commands.add_parser(
-        "benchmark-direct", help="measure full-field and regional direct ptychography joint fits on CUDA or MPS",
-    )
-    benchmark.add_argument("source", type=Path, help="local H5 or QEM acquisition")
-    benchmark.add_argument("--output", type=Path, required=True, help="write the timing report outside the repository")
-    benchmark.add_argument("--backend", choices=("auto", "cuda", "mps"), default="auto")
-    benchmark.add_argument("--runs", type=int, default=6, help="one first observation plus five warm measurements")
-    benchmark.add_argument("--region-sizes", type=int, nargs="+", default=[256, 128])
-    benchmark.add_argument("--trials", type=int, default=200)
-    benchmark.add_argument("--seed", type=int, default=42)
-    benchmark.add_argument("--require-installed", action="store_true", help="reject editable source installs for release qualification")
-    benchmark.add_argument("--reference-phase", type=Path, help="compare with a frozen Auto phase .npy from the same backend and acquisition")
-    benchmark.add_argument("--voltage-kv", type=float)
-    benchmark.add_argument("--semiangle-mrad", type=float)
-    benchmark.add_argument("--scan-sampling-a", type=float, nargs="+")
-    benchmark.add_argument("--detector-sampling-mrad", type=float, nargs="+")
     convert_command = commands.add_parser(
         "convert",
         help="convert Arina HDF5 acquisitions into .qem copies",
@@ -65,72 +48,12 @@ def _parser() -> argparse.ArgumentParser:
         help="check .qem integrity and metadata without a GPU",
     )
     validate_command.add_argument("paths", nargs="+", type=Path, help=".qem files to check")
-    serve_command = commands.add_parser(
-        "serve",
-        help="serve native 4D-STEM browsing over loopback",
-        description=(
-            "Serve one remote 4D-STEM folder to a native client. The server "
-            "listens only on 127.0.0.1 and is intended to be reached through SSH."
-        ),
-    )
-    serve_command.add_argument("data_folder", help="folder containing *_master.h5 sessions")
-    device_selection = serve_command.add_mutually_exclusive_group()
-    device_selection.add_argument(
-        "--device",
-        type=int,
-        help="use one CUDA device index",
-    )
-    device_selection.add_argument(
-        "--devices",
-        default="auto",
-        help="CUDA device pool: auto or comma-separated indices (default: auto)",
-    )
-    serve_command.add_argument(
-        "--port", type=int, default=8780,
-        help="loopback port (default: 8780; another local service may already use it, then pass --port)",
-    )
-    serve_command.add_argument(
-        "--implementation-revision",
-        default=__version__,
-        help=(
-            "quantem.gpu revision reported to clients, for example an exact Git "
-            "commit (default: the installed package version)"
-        ),
-    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the requested QuantEM GPU command."""
     args = _parser().parse_args(argv)
-    if args.command == "benchmark-direct":
-        import json
-        from quantem.gpu.benchmark import run_direct
-
-        calibration = {
-            "voltage_kV": args.voltage_kv, "semiangle_mrad": args.semiangle_mrad,
-            "scan_sampling_A": args.scan_sampling_a,
-            "detector_sampling_mrad": args.detector_sampling_mrad,
-        }
-        calibration = {name: value for name, value in calibration.items() if value is not None}
-        for name in ("scan_sampling_A", "detector_sampling_mrad"):
-            value = calibration.get(name)
-            if value is not None and len(value) == 1:
-                calibration[name] = value[0]
-        report = run_direct(
-            args.source, backend=args.backend, runs=args.runs,
-            region_sizes=tuple(args.region_sizes), trials=args.trials,
-            seed=args.seed, calibration=calibration, progress=print,
-            require_installed=args.require_installed,
-            reference_phase=args.reference_phase,
-        )
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-        print("Fit                              first (s)   warm median (s)   warm p90 (s)")
-        for name, result in report["measurements"].items():
-            print(f"{name:32} {result['first_s']:9.3f} {result['warm_p50_s']:17.3f} {result['warm_p90_s']:14.3f}")
-        print("Each measurement uses one seed, the full trial budget and Newton. Browser paint is excluded.")
-        return 0
     if args.command == "convert":
         try:
             convert._explicit_calibration(args.voltage_kv, args.semiangle_mrad,
@@ -218,50 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if failed else 0
     if args.command == "validate":
         return validation.main([str(path) for path in args.paths])
-    if not 1 <= args.port <= 65_535:
-        raise SystemExit("--port must be between 1 and 65535")
-    if args.device is not None and args.device < 0:
-        raise SystemExit("--device must be zero or greater")
-    if args.device is not None:
-        devices: list[int] | str = [args.device]
-    elif args.devices == "auto":
-        devices = "auto"
-    else:
-        try:
-            devices = list(dict.fromkeys(int(value) for value in args.devices.split(",")))
-        except ValueError as exc:
-            raise SystemExit("--devices must be 'auto' or comma-separated CUDA indices") from exc
-        if not devices or any(device < 0 for device in devices):
-            raise SystemExit("--devices must contain CUDA indices zero or greater")
-    if not Path(args.data_folder).is_dir():
-        raise SystemExit(f"quantem-gpu serve: {args.data_folder} is not a folder")
-    try:
-        import uvicorn
-    except ImportError as exc:
-        raise SystemExit(
-            "Remote viewing requires FastAPI and Uvicorn. Install "
-            "quantem.gpu with the remote extra: "
-            "pip install 'quantem.gpu[cuda,remote]'"
-        ) from exc
-
-    from quantem.gpu.remote import create_app
-
-    app = create_app(
-        args.data_folder,
-        devices=devices,
-        implementation_revision=args.implementation_revision,
-    )
-    service = app.state.browse_service
-    if not service.residency.gpus:
-        raise SystemExit(f"CUDA unavailable: {service.device_error}")
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=args.port,
-        access_log=False,
-        log_level="warning",
-    )
-    return 0
+    raise SystemExit(f"quantem-gpu: unknown command {args.command!r}")
 
 
 if __name__ == "__main__":  # pragma: no cover

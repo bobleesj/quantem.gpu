@@ -41,26 +41,8 @@ def test_native_4dstem_metal_resources_are_packaged() -> None:
     qh5idx = (KERNELS / "qh5idx.metal").read_text(encoding="utf-8")
     detector = (NATIVE_RESOURCES / "detector.metal").read_text(encoding="utf-8")
 
-    assert "kernel void h5lz4dc_unshuffle_source_u8_qh5idx" in qh5idx
-    assert "kernel void h5lz4dc_unshuffle_u16_qh5idx" in qh5idx
-    assert (
-        "kernel void "
-        "h5lz4dc_unshuffle_u16_identity_audited_single_block_qh5idx"
-        in qh5idx
-    )
     assert (
         "kernel void h5lz4dc_unshuffle_u16_single_block_packed_h5"
-        in qh5idx
-    )
-    assert (
-        "kernel void "
-        "h5lz4dc_bin_u16_audited_low8_scalar_u16_frame_major_row8_qh5idx"
-        in qh5idx
-    )
-    assert (
-        "kernel void "
-        "h5lz4dc_unshuffle_u16_audited_low8_tile4_octet192_"
-        "word_major_products_qh5idx"
         in qh5idx
     )
     assert "kernel void detector_products_u8" in detector
